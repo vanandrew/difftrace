@@ -3,7 +3,12 @@ import sys
 
 import pytest
 
-from difftrace.graph import Workspace, load_workspaces, parse_lock_file
+from difftrace.graph import (
+    Workspace,
+    load_workspaces,
+    parse_full_lock,
+    parse_lock_file,
+)
 
 
 class TestParseLockFile:
@@ -165,6 +170,127 @@ class TestParseLockFile:
         with caplog.at_level(logging.WARNING, logger="difftrace.graph"):
             parse_lock_file(lock_file)
         assert "no recognized source path" in caplog.text
+
+
+FULL_LOCK = """\
+version = 1
+requires-python = ">=3.11"
+
+[manifest]
+members = ["api", "shared"]
+
+[manifest.dependency-groups]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "api"
+version = "0.1.0"
+source = { editable = "packages/api" }
+dependencies = [
+    { name = "shared" },
+    { name = "requests" },
+]
+
+[[package]]
+name = "shared"
+version = "0.1.0"
+source = { editable = "packages/shared" }
+dependencies = [
+    { name = "numpy" },
+]
+
+[[package]]
+name = "requests"
+version = "2.31.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://example/requests.whl", hash = "sha256:req" },
+]
+
+[[package]]
+name = "numpy"
+version = "1.26.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "pytest"
+version = "8.0.0"
+source = { registry = "https://pypi.org/simple" }
+"""
+
+
+class TestParseFullLock:
+    def test_includes_third_party_nodes(self):
+        full = parse_full_lock(FULL_LOCK)
+        # Unlike the member-only graph, third-party packages are nodes.
+        assert set(full.fingerprints) == {
+            "api",
+            "shared",
+            "requests",
+            "numpy",
+            "pytest",
+        }
+
+    def test_members(self):
+        full = parse_full_lock(FULL_LOCK)
+        assert full.members == {"api", "shared"}
+
+    def test_forward_edges_unfiltered(self):
+        full = parse_full_lock(FULL_LOCK)
+        assert full.forward["api"] == {"shared", "requests"}
+        assert full.forward["shared"] == {"numpy"}
+
+    def test_reverse_edges_reach_third_party(self):
+        full = parse_full_lock(FULL_LOCK)
+        assert full.reverse["numpy"] == {"shared"}
+        assert full.reverse["requests"] == {"api"}
+        assert full.reverse["shared"] == {"api"}
+
+    def test_manifest_and_toplevel_captured(self):
+        full = parse_full_lock(FULL_LOCK)
+        assert full.requires_python == ">=3.11"
+        assert "dev" in full.dependency_groups
+
+    def test_fingerprint_tracks_version(self):
+        full = parse_full_lock(FULL_LOCK)
+        bumped = FULL_LOCK.replace('version = "1.26.0"', 'version = "1.26.1"')
+        after = parse_full_lock(bumped)
+        assert full.fingerprints["numpy"] != after.fingerprints["numpy"]
+        assert full.fingerprints["api"] == after.fingerprints["api"]
+
+    def test_fingerprint_tracks_wheel_hash(self):
+        full = parse_full_lock(FULL_LOCK)
+        rehashed = FULL_LOCK.replace("sha256:req", "sha256:req2")
+        after = parse_full_lock(rehashed)
+        assert full.fingerprints["requests"] != after.fingerprints["requests"]
+
+    def test_invalid_toml_raises(self):
+        with pytest.raises(ValueError, match="not valid TOML"):
+            parse_full_lock("this is [not valid >>>")
+
+    def test_no_manifest_yields_empty_members(self):
+        """A lock without a manifest parses to zero members (caller falls back)."""
+        full = parse_full_lock(
+            'version = 1\n\n[[package]]\nname = "foo"\nversion = "1.0"\n'
+            'source = { registry = "https://pypi.org/simple" }\n'
+        )
+        assert full.members == set()
+        assert "foo" in full.fingerprints
+
+    def test_no_dev_excludes_dev_edges(self):
+        lock = (
+            'version = 1\n\n[manifest]\nmembers = ["api"]\n\n'
+            "[[package]]\n"
+            'name = "api"\nversion = "0.1.0"\n'
+            'source = { editable = "packages/api" }\n'
+            "[package.dev-dependencies]\n"
+            'dev = [{ name = "mypy" }]\n\n'
+            "[[package]]\n"
+            'name = "mypy"\nversion = "1.0.0"\n'
+            'source = { registry = "https://pypi.org/simple" }\n'
+        )
+        assert "mypy" in parse_full_lock(lock).forward["api"]
+        assert "api" not in parse_full_lock(lock, include_dev=False).forward
 
 
 class TestLoadWorkspaces:

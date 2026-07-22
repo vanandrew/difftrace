@@ -16,9 +16,11 @@ from difftrace.diff import (
     get_git_root,
     map_files_to_packages,
     normalize_extensions,
+    read_lock_at_ref,
     route_files_to_workspaces,
 )
 from difftrace.graph import Workspace, load_workspaces
+from difftrace.lockscope import analyze_lock_scope
 from difftrace.traverse import find_affected_packages
 
 logger = logging.getLogger(__name__)
@@ -95,6 +97,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--test-all",
         action="store_true",
         help="Force testing all packages, skipping git diff entirely",
+    )
+    parser.add_argument(
+        "--lock-scope",
+        action="store_true",
+        help=(
+            "Scope uv.lock changes by dependency graph instead of triggering "
+            "test-all. Diffs the lock, reverse-walks each changed dependency to "
+            "the members that use it, and falls back to test-all only for "
+            "manifest or tooling changes. Without this flag a uv.lock change "
+            "triggers test-all."
+        ),
     )
     parser.add_argument(
         "--detailed",
@@ -234,6 +247,11 @@ def run(args: argparse.Namespace) -> dict:
         )
 
         root_triggers, dir_triggers = _parse_triggers(args.root_trigger)
+        if args.lock_scope:
+            # uv.lock changes are analyzed by dependency graph rather than
+            # forcing a blanket test_all. Drop it from the trigger set so the
+            # file-based pass ignores it; the lock diff below handles it.
+            root_triggers = root_triggers - {"uv.lock"}
 
         # Global test_all: any changed file at the git root that matches a root
         # trigger. This keeps today's single-lock-at-git-root behavior intact
@@ -265,6 +283,33 @@ def run(args: argparse.Namespace) -> dict:
                     test_all = True
             ws_directly.append(directly)
 
+        # Lock-scope: diff each changed uv.lock against its base revision and
+        # reverse-walk the changed dependencies to the members that use them. A
+        # manifest or tooling change falls back to test_all, mirroring the
+        # single-lock/multi-lock scoping of a root trigger.
+        ws_lock_hit: list[set[str]] = [set() for _ in workspaces]
+        if args.lock_scope and not test_all:
+            changed_set = set(changed_files)
+            for i, ws in enumerate(workspaces):
+                try:
+                    lock_rel = ws.lock_path.relative_to(git_root).as_posix()
+                except ValueError:
+                    continue  # lock outside the git root — can't diff via git
+                if lock_rel not in changed_set:
+                    continue
+                verdict = analyze_lock_scope(
+                    read_lock_at_ref(args.base, lock_rel, repo_root=git_root),
+                    ws.lock_path.read_text(),
+                    include_dev=not args.no_dev,
+                    include_optional=not args.no_optional,
+                )
+                if verdict.fall_back:
+                    ws_directly[i] = set(ws.graph.packages.keys()) - virtual_roots[i]
+                    if not is_multi:
+                        test_all = True
+                else:
+                    ws_lock_hit[i] = verdict.affected_members
+
         ws_affected = []
         for i, ws in enumerate(workspaces):
             if args.direct_only:
@@ -274,8 +319,8 @@ def run(args: argparse.Namespace) -> dict:
             else:
                 aff = (
                     find_affected_packages(ws_directly[i], ws.graph.reverse)
-                    - virtual_roots[i]
-                )
+                    | ws_lock_hit[i]
+                ) - virtual_roots[i]
             ws_affected.append(aff)
 
     ws_directly = [d - exclude_set for d in ws_directly]

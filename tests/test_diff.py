@@ -11,6 +11,7 @@ from difftrace.diff import (
     get_git_root,
     map_files_to_packages,
     normalize_extensions,
+    read_lock_at_ref,
     relativize_to_workspace,
     route_files_to_workspaces,
 )
@@ -120,6 +121,38 @@ class TestGetChangedFiles:
         with caplog.at_level(logging.WARNING, logger="difftrace.diff"):
             get_changed_files("origin/main")
         assert "same commit" not in caplog.text
+
+
+class TestReadLockAtRef:
+    @patch("difftrace.diff.subprocess.run")
+    def test_returns_content(self, mock_run):
+        mock_run.return_value.returncode = 0
+        mock_run.return_value.stdout = "version = 1\n"
+        result = read_lock_at_ref("origin/main", "uv.lock")
+        assert result == "version = 1\n"
+        args = mock_run.call_args[0][0]
+        assert args == ["git", "show", "origin/main:uv.lock"]
+
+    @patch("difftrace.diff.subprocess.run")
+    def test_missing_object_returns_none(self, mock_run):
+        """A path absent at the ref (newly added lock) yields None, not an error."""
+        mock_run.return_value.returncode = 128
+        mock_run.return_value.stderr = "fatal: path 'uv.lock' does not exist"
+        assert read_lock_at_ref("origin/main", "uv.lock") is None
+
+    @patch("difftrace.diff.subprocess.run")
+    def test_nested_path(self, mock_run):
+        mock_run.return_value.returncode = 0
+        mock_run.return_value.stdout = "version = 1\n"
+        read_lock_at_ref("abc123", "python/uv.lock")
+        args = mock_run.call_args[0][0]
+        assert args == ["git", "show", "abc123:python/uv.lock"]
+
+    @patch("difftrace.diff.subprocess.run")
+    def test_timeout_raises(self, mock_run):
+        mock_run.side_effect = subprocess.TimeoutExpired(cmd="git", timeout=30)
+        with pytest.raises(RuntimeError, match="timed out after 30 seconds"):
+            read_lock_at_ref("origin/main", "uv.lock")
 
 
 class TestRelativizeToWorkspace:

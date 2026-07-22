@@ -105,6 +105,11 @@ class TestBuildParser:
         args = parser.parse_args(["--test-all"])
         assert args.test_all is True
 
+    def test_lock_scope_flag(self):
+        parser = build_parser()
+        args = parser.parse_args(["--lock-scope"])
+        assert args.lock_scope is True
+
     def test_defaults(self):
         parser = build_parser()
         args = parser.parse_args([])
@@ -115,6 +120,7 @@ class TestBuildParser:
         assert args.no_optional is False
         assert args.direct_only is False
         assert args.test_all is False
+        assert args.lock_scope is False
         assert args.detailed is False
         assert args.verbose is False
         assert args.root_trigger is None
@@ -541,6 +547,184 @@ class TestRun:
         args = self._make_args(tmp_path, no_optional=True)
         result = run(args)
         assert "api" in result["affected"]
+
+
+LOCKSCOPE_BASE = """\
+version = 1
+requires-python = ">=3.11"
+
+[manifest]
+members = ["api", "worker", "shared"]
+
+[manifest.dependency-groups]
+dev = [{ name = "pytest", specifier = ">=8" }]
+
+[[package]]
+name = "api"
+version = "0.1.0"
+source = { editable = "packages/api" }
+dependencies = [
+    { name = "shared" },
+    { name = "requests" },
+]
+
+[[package]]
+name = "worker"
+version = "0.1.0"
+source = { editable = "packages/worker" }
+dependencies = [
+    { name = "shared" },
+]
+
+[[package]]
+name = "shared"
+version = "0.1.0"
+source = { editable = "packages/shared" }
+dependencies = [
+    { name = "numpy" },
+]
+
+[[package]]
+name = "requests"
+version = "2.31.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "numpy"
+version = "1.26.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "pytest"
+version = "8.0.0"
+source = { registry = "https://pypi.org/simple" }
+"""
+
+
+def _result(stdout: str = "", returncode: int = 0, stderr: str = ""):
+    return type(
+        "R",
+        (),
+        {"returncode": returncode, "stdout": stdout, "stderr": stderr},
+    )()
+
+
+class TestLockScopeRun:
+    """--lock-scope: diff uv.lock and map the change instead of test_all."""
+
+    def _args(self, tmp_path, current_lock: str, *, lock_scope: bool = True):
+        lock_file = tmp_path / "uv.lock"
+        lock_file.write_text(current_lock)
+        parser = build_parser()
+        argv = ["--lock-file", str(lock_file)]
+        if lock_scope:
+            argv.append("--lock-scope")
+        return parser.parse_args(argv)
+
+    def _mocks(self, mock_run, tmp_path, diff_out: str, base_lock: str | None):
+        seq = [
+            _result(stdout=str(tmp_path) + "\n"),  # get_git_root
+            _sha_result("aaa"),
+            _sha_result("bbb"),
+            _result(stdout=diff_out),  # git diff --name-only
+        ]
+        if base_lock is not None:
+            seq.append(_result(stdout=base_lock))  # git show base:uv.lock
+        mock_run.side_effect = seq
+
+    @patch("difftrace.diff.subprocess.run")
+    def test_scoped_dependency_bump(self, mock_run, tmp_path):
+        """A requests bump reaches only api — not a full rebuild."""
+        current = LOCKSCOPE_BASE.replace('version = "2.31.0"', 'version = "2.32.0"')
+        self._mocks(mock_run, tmp_path, "uv.lock\n", LOCKSCOPE_BASE)
+        result = run(self._args(tmp_path, current))
+        assert result["test_all"] is False
+        assert set(result["affected"]) == {"api"}
+        assert result["directly_changed"] == []
+
+    @patch("difftrace.diff.subprocess.run")
+    def test_shared_dependency_bump_fans_to_dependents(self, mock_run, tmp_path):
+        """numpy → shared → api, worker."""
+        current = LOCKSCOPE_BASE.replace('version = "1.26.0"', 'version = "1.26.1"')
+        self._mocks(mock_run, tmp_path, "uv.lock\n", LOCKSCOPE_BASE)
+        result = run(self._args(tmp_path, current))
+        assert result["test_all"] is False
+        assert set(result["affected"]) == {"shared", "api", "worker"}
+
+    @patch("difftrace.diff.subprocess.run")
+    def test_tooling_bump_falls_back_to_test_all(self, mock_run, tmp_path):
+        """A pytest bump reaches no member → full rebuild."""
+        current = LOCKSCOPE_BASE.replace('version = "8.0.0"', 'version = "8.1.0"')
+        self._mocks(mock_run, tmp_path, "uv.lock\n", LOCKSCOPE_BASE)
+        result = run(self._args(tmp_path, current))
+        assert result["test_all"] is True
+        assert set(result["affected"]) == {"api", "worker", "shared"}
+
+    @patch("difftrace.diff.subprocess.run")
+    def test_manifest_member_change_falls_back(self, mock_run, tmp_path):
+        current = LOCKSCOPE_BASE.replace(
+            'members = ["api", "worker", "shared"]',
+            'members = ["api", "worker", "shared", "extra"]',
+        )
+        self._mocks(mock_run, tmp_path, "uv.lock\n", LOCKSCOPE_BASE)
+        result = run(self._args(tmp_path, current))
+        assert result["test_all"] is True
+
+    @patch("difftrace.diff.subprocess.run")
+    def test_noop_lock_change_affects_nothing(self, mock_run, tmp_path):
+        """uv.lock is no longer a blanket trigger: an inert diff rebuilds nothing."""
+        self._mocks(mock_run, tmp_path, "uv.lock\n", LOCKSCOPE_BASE)
+        result = run(self._args(tmp_path, LOCKSCOPE_BASE))
+        assert result["test_all"] is False
+        assert result["affected"] == []
+
+    @patch("difftrace.diff.subprocess.run")
+    def test_lock_and_file_change_union(self, mock_run, tmp_path):
+        """A file change and a lock change union their affected sets."""
+        current = LOCKSCOPE_BASE.replace('version = "2.31.0"', 'version = "2.32.0"')
+        self._mocks(
+            mock_run, tmp_path, "packages/worker/main.py\nuv.lock\n", LOCKSCOPE_BASE
+        )
+        result = run(self._args(tmp_path, current))
+        assert result["test_all"] is False
+        # worker from the file change, api from the requests bump.
+        assert set(result["affected"]) == {"worker", "api"}
+
+    @patch("difftrace.diff.subprocess.run")
+    def test_missing_base_lock_falls_back(self, mock_run, tmp_path):
+        """No base revision to diff (git show fails) → full rebuild."""
+        self._mocks(mock_run, tmp_path, "uv.lock\n", base_lock=None)
+        # git show returns non-zero → read_lock_at_ref yields None.
+        mock_run.side_effect = [
+            _result(stdout=str(tmp_path) + "\n"),
+            _sha_result("aaa"),
+            _sha_result("bbb"),
+            _result(stdout="uv.lock\n"),
+            _result(returncode=128, stderr="does not exist"),
+        ]
+        result = run(self._args(tmp_path, LOCKSCOPE_BASE))
+        assert result["test_all"] is True
+
+    @patch("difftrace.diff.subprocess.run")
+    def test_direct_only_omits_lock_derived_members(self, mock_run, tmp_path):
+        """Lock-derived members are transitive, so --direct-only skips them."""
+        current = LOCKSCOPE_BASE.replace('version = "2.31.0"', 'version = "2.32.0"')
+        self._mocks(mock_run, tmp_path, "uv.lock\n", LOCKSCOPE_BASE)
+        args = self._args(tmp_path, current)
+        args.direct_only = True
+        result = run(args)
+        assert result["affected"] == []
+
+    @patch("difftrace.diff.subprocess.run")
+    def test_without_lock_scope_uv_lock_still_triggers_test_all(
+        self, mock_run, tmp_path
+    ):
+        """Regression guard: default behavior is unchanged when flag is off."""
+        # No git show is issued because lock-scope is disabled.
+        self._mocks(mock_run, tmp_path, "uv.lock\n", base_lock=None)
+        result = run(self._args(tmp_path, LOCKSCOPE_BASE, lock_scope=False))
+        assert result["test_all"] is True
+        assert set(result["affected"]) == {"api", "worker", "shared"}
 
 
 class TestMain:

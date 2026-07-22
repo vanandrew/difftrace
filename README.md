@@ -122,6 +122,7 @@ You can always override with an explicit `base`:
 | `no-optional` | `false` | Exclude optional dependencies from the dependency graph |
 | `direct-only` | `false` | Only output directly changed packages, skip transitive dependents |
 | `test-all` | `false` | Force testing all packages, skipping git diff entirely |
+| `lock-scope` | `false` | Scope `uv.lock` changes by dependency graph instead of triggering `test_all` (see [Lock Scoping](#lock-scoping)) |
 | `root-triggers` | — | Comma-separated list of additional trigger patterns (e.g. `Dockerfile,docker/`) |
 | `verbose` | `false` | Enable debug logging to stderr |
 
@@ -192,6 +193,9 @@ difftrace --direct-only
 
 # Force testing all packages (skip git diff entirely)
 difftrace --test-all
+
+# Scope uv.lock changes by dependency graph instead of rebuilding everything
+difftrace --lock-scope
 
 # Show which files mapped to which packages
 difftrace --detailed
@@ -288,6 +292,7 @@ packages/worker
 | `--paths` | off | Output affected source paths, one per line |
 | `--direct-only` | off | Only report directly changed packages |
 | `--test-all` | off | Force testing all packages, skip git diff entirely |
+| `--lock-scope` | off | Scope `uv.lock` changes by dependency graph instead of triggering `test_all` (see [Lock Scoping](#lock-scoping)) |
 | `--detailed` | off | Include file-to-package mappings in output |
 | `--no-dev` | off | Exclude dev dependencies from the graph |
 | `--no-optional` | off | Exclude optional dependencies from the graph |
@@ -314,6 +319,23 @@ Scope depends on the lock count:
 
 - **Single-lock** — any trigger match (whether at git root or nested workspace root) sets `test_all: true`.
 - **Multi-lock** — only triggers at the git root set global `test_all`. A sub-workspace's own `uv.lock` / `pyproject.toml` marks that workspace's packages as directly changed but doesn't fan out to sibling workspaces.
+
+### Lock Scoping
+
+By default a `uv.lock` change is a blanket root trigger: bump one dependency and every package rebuilds. In a large monorepo most dependency bumps touch only a handful of packages, so that fan-out is mostly wasted work.
+
+With `lock-scope` (`--lock-scope`), `uv.lock` stops being a blanket trigger. Instead difftrace diffs the lock against its base revision and maps the change to the packages that actually use it:
+
+1. **Diff the lock.** Read the base revision with `git show <base>:uv.lock` and compare it to the working tree at the `[[package]]` level. A package counts as changed if it was added, removed, or its version / source / artifact hashes changed.
+2. **Reverse-walk the full graph.** difftrace builds a graph over *every* locked package — third-party packages included, not just workspace members — and reverse-walks each changed package to the members that transitively depend on it. Those members are unioned into the affected set.
+3. **Fall back when a change can't be mapped safely.** A change to the workspace members list, the manifest `dependency-groups`, or the top-level `requires-python` / `resolution-markers` falls back to `test_all`. So does a changed dependency that no member reaches — that's tooling (pytest, coverage, linters, …) that lives in the manifest dependency-groups and runs in every package's build, so it must rebuild everything.
+
+Two approximations, both on the safe side — difftrace never under-builds:
+
+- Edges are walked by name, ignoring environment markers, so a platform-specific dependency may rebuild a member it didn't truly reach.
+- PEP 517 build-backend requirements aren't in the lock's dependency arrays, but the fall-back covers the tooling that matters.
+
+`lock-scope` is opt-in and composes with the other flags: `--no-dev` / `--no-optional` narrow the graph the same way they do for the member graph, and `--direct-only` still reports only directly changed packages (lock-derived members are transitive, so they're omitted under `--direct-only`).
 
 ### Edge Cases
 
