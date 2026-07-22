@@ -187,7 +187,13 @@ class FullLock:
     """
 
     members: set[str] = field(default_factory=set)
-    fingerprints: dict[str, tuple] = field(default_factory=dict)
+    # Package name → the set of fingerprints of every lock entry under that name.
+    # A name can appear more than once (e.g. one entry per resolution marker, so
+    # ipython 9.10.1 for python < 3.12 and 9.12.0 for >= 3.12 sit side by side).
+    # Keying by name alone would let the entries overwrite each other and hide a
+    # change to any but the last, so each name holds the whole set and a diff to
+    # any single entry flips it.
+    fingerprints: dict[str, frozenset[tuple]] = field(default_factory=dict)
     forward: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     reverse: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
     dependency_groups: dict = field(default_factory=dict)
@@ -276,16 +282,18 @@ def parse_full_lock(
         resolution_markers=data.get("resolution-markers", []),
     )
 
+    fingerprints: dict[str, set[tuple]] = defaultdict(set)
     for pkg_data in data.get("package", []):
         name = pkg_data.get("name")
         if not name:
             continue
-        full.fingerprints[name] = _package_fingerprint(pkg_data)
+        fingerprints[name].add(_package_fingerprint(pkg_data))
         deps = _all_dependency_names(
             pkg_data, include_optional=include_optional, include_dev=include_dev
         )
         if deps:
             full.forward[name] |= deps
+    full.fingerprints = {name: frozenset(fps) for name, fps in fingerprints.items()}
 
     for name, deps in full.forward.items():
         for dep in deps:
