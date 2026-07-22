@@ -172,6 +172,39 @@ class TestParseLockFile:
         assert "no recognized source path" in caplog.text
 
 
+MULTI_VERSION_LOCK = """\
+version = 1
+requires-python = ">=3.11"
+
+[manifest]
+members = ["app"]
+
+[[package]]
+name = "app"
+version = "0.1.0"
+source = { editable = "packages/app" }
+dependencies = [
+    { name = "ipython" },
+]
+
+[[package]]
+name = "ipython"
+version = "9.10.1"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://example/ipython-9.10.1.whl", hash = "sha256:ip1" },
+]
+
+[[package]]
+name = "ipython"
+version = "9.12.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://example/ipython-9.12.0.whl", hash = "sha256:ip2" },
+]
+"""
+
+
 FULL_LOCK = """\
 version = 1
 requires-python = ">=3.11"
@@ -263,6 +296,23 @@ class TestParseFullLock:
         rehashed = FULL_LOCK.replace("sha256:req", "sha256:req2")
         after = parse_full_lock(rehashed)
         assert full.fingerprints["requests"] != after.fingerprints["requests"]
+
+    def test_multi_version_entries_are_all_kept(self):
+        """A name locked at two versions keeps both fingerprints, not just one."""
+        full = parse_full_lock(MULTI_VERSION_LOCK)
+        assert len(full.fingerprints["ipython"]) == 2
+
+    def test_multi_version_change_to_non_last_entry_is_detected(self):
+        """Bumping the first of two same-name entries still flips the name.
+
+        Keying fingerprints by name alone would let the trailing 9.12.0 entry
+        overwrite the leading 9.10.1 one, so a bump confined to 9.10.1 would
+        look unchanged. The per-name set makes the diff visible.
+        """
+        full = parse_full_lock(MULTI_VERSION_LOCK)
+        bumped = MULTI_VERSION_LOCK.replace('version = "9.10.1"', 'version = "9.11.0"')
+        after = parse_full_lock(bumped)
+        assert full.fingerprints["ipython"] != after.fingerprints["ipython"]
 
     def test_invalid_toml_raises(self):
         with pytest.raises(ValueError, match="not valid TOML"):

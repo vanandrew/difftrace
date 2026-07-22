@@ -261,6 +261,34 @@ class TestScopedToMembers:
         assert verdict.changed_packages == {"requests", "urllib3"}
 
 
+class TestMultiVersionDependency:
+    """A transitive dependency locked at two versions (one per resolution marker)
+    must still be reverse-walked to the member that uses it. Keying lock entries
+    by name alone let the trailing entry overwrite the leading one, so a bump
+    confined to the leading entry looked unchanged and the member was skipped.
+    """
+
+    # app → ipython, with ipython locked at two versions. The bump touches only
+    # the first (9.10.1) entry; the trailing 9.12.0 entry is left untouched.
+    def _ipython_lock(self, first_version: str) -> str:
+        return _lock(
+            ["app"],
+            [
+                _pkg("app", source={"editable": "packages/app"}, deps=["ipython"]),
+                _pkg("ipython", version=first_version, wheel_hash="sha256:ip1"),
+                _pkg("ipython", version="9.12.0", wheel_hash="sha256:ip2"),
+            ],
+        )
+
+    def test_bump_of_non_last_entry_reaches_member(self):
+        base = self._ipython_lock("9.10.1")
+        current = self._ipython_lock("9.11.0")
+        verdict = analyze_lock_scope(base, current)
+        assert verdict.fall_back is False
+        assert verdict.affected_members == {"app"}
+        assert "ipython" in verdict.changed_packages
+
+
 class TestGraphFlags:
     def test_no_dev_excludes_dev_edges(self):
         """With include_dev=False, a member's dev-only dep doesn't reach it."""
