@@ -34,6 +34,10 @@ inputs:
     description: "Force testing all packages, skipping git diff entirely"
     required: false
     default: "false"
+  lock-scope:
+    description: "Scope uv.lock changes by dependency graph instead of triggering test_all. Diffs the lock and reverse-walks each changed dependency to the members that use it; falls back to test_all only for manifest or tooling changes."
+    required: false
+    default: "false"
   root-triggers:
     description: "Comma-separated list of additional file/dir patterns that trigger test_all (e.g. 'Dockerfile,docker/'). Append / for directory prefixes."
     required: false
@@ -116,6 +120,7 @@ runs:
         echo "no-optional:        ${{ inputs.no-optional }}"
         echo "direct-only:        ${{ inputs.direct-only }}"
         echo "test-all:           ${{ inputs.test-all }}"
+        echo "lock-scope:         ${{ inputs.lock-scope }}"
         echo "root-triggers:      ${{ inputs.root-triggers }}"
         echo "verbose:            ${{ inputs.verbose }}"
         echo ""
@@ -190,6 +195,9 @@ runs:
         fi
         if [ "${{ inputs.test-all }}" = "true" ]; then
           FLAGS="$FLAGS --test-all"
+        fi
+        if [ "${{ inputs.lock-scope }}" = "true" ]; then
+          FLAGS="$FLAGS --lock-scope"
         fi
         if [ -n "${{ inputs.root-triggers }}" ]; then
           IFS=',' read -ra TRIGGERS <<< "${{ inputs.root-triggers }}"

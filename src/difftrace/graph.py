@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import tomllib
 from collections import defaultdict
@@ -172,6 +173,125 @@ def parse_lock_file(
 
     logger.debug("Parsed %d workspace members from %s", len(graph.packages), lock_path)
     return graph
+
+
+@dataclass
+class FullLock:
+    """Whole-lock view of a uv.lock, used for lock-diffing.
+
+    Unlike the member-only DependencyGraph, this keeps every locked package as
+    a graph node — third-party packages (numpy, torch, prefect, …) included —
+    so a changed dependency can be reverse-walked to the workspace members that
+    transitively depend on it. It also carries the manifest and top-level
+    fields that gate the conservative fall-back to a full rebuild.
+    """
+
+    members: set[str] = field(default_factory=set)
+    fingerprints: dict[str, tuple] = field(default_factory=dict)
+    forward: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
+    reverse: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
+    dependency_groups: dict = field(default_factory=dict)
+    requires_python: str | None = None
+    resolution_markers: list[str] = field(default_factory=list)
+
+
+def _package_fingerprint(pkg_data: dict) -> tuple:
+    """Identity of a locked package: version, source, and artifact hashes.
+
+    Two entries with the same fingerprint resolve to the same code, so a diff
+    that leaves every fingerprint unchanged means there is nothing to rebuild.
+    """
+    source = pkg_data.get("source", {})
+    sdist = pkg_data.get("sdist")
+    sdist_hash = sdist.get("hash") if isinstance(sdist, dict) else None
+    wheels = pkg_data.get("wheels", [])
+    if isinstance(wheels, list):
+        wheel_hashes = tuple(
+            sorted(w.get("hash", "") for w in wheels if isinstance(w, dict))
+        )
+    else:
+        wheel_hashes = ()
+    return (
+        pkg_data.get("version"),
+        json.dumps(source, sort_keys=True),
+        sdist_hash,
+        wheel_hashes,
+    )
+
+
+def _all_dependency_names(
+    pkg_data: dict, *, include_optional: bool, include_dev: bool
+) -> set[str]:
+    """Every dependency name of a package, unfiltered by workspace membership."""
+    names: set[str] = set()
+    for dep in pkg_data.get("dependencies", []):
+        name = dep.get("name")
+        if name:
+            names.add(name)
+    if include_optional:
+        for group in pkg_data.get("optional-dependencies", {}).values():
+            for dep in group:
+                name = dep.get("name")
+                if name:
+                    names.add(name)
+    if include_dev:
+        for group in pkg_data.get("dev-dependencies", {}).values():
+            for dep in group:
+                name = dep.get("name")
+                if name:
+                    names.add(name)
+    return names
+
+
+def parse_full_lock(
+    text: str,
+    *,
+    include_dev: bool = True,
+    include_optional: bool = True,
+) -> FullLock:
+    """Parse lock text into a whole-lock graph (members + third-party nodes).
+
+    This is the full-package-graph mode: it skips the members-only dependency
+    filter that parse_lock_file applies, so third-party packages enter the
+    graph as nodes and edges.
+
+    Args:
+        text: Raw uv.lock contents.
+        include_dev: Whether to include dev-dependency edges.
+        include_optional: Whether to include optional-dependency edges.
+
+    Raises:
+        ValueError: If the text is not valid TOML.
+    """
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"lock content is not valid TOML: {exc}") from exc
+
+    manifest = data.get("manifest") or {}
+    full = FullLock(
+        members=set(manifest.get("members", [])),
+        dependency_groups=manifest.get("dependency-groups", {}),
+        requires_python=data.get("requires-python"),
+        resolution_markers=data.get("resolution-markers", []),
+    )
+
+    for pkg_data in data.get("package", []):
+        name = pkg_data.get("name")
+        if not name:
+            continue
+        full.fingerprints[name] = _package_fingerprint(pkg_data)
+        deps = _all_dependency_names(
+            pkg_data, include_optional=include_optional, include_dev=include_dev
+        )
+        if deps:
+            full.forward[name] |= deps
+
+    for name, deps in full.forward.items():
+        for dep in deps:
+            full.reverse[dep].add(name)
+
+    return full
 
 
 def load_workspaces(

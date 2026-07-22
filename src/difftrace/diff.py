@@ -99,6 +99,29 @@ def get_changed_files(base_ref: str, repo_root: Path | None = None) -> list[str]
     return files
 
 
+def read_lock_at_ref(ref: str, path: str, repo_root: Path | None = None) -> str | None:
+    """Return the contents of ``path`` at git ``ref`` via ``git show``.
+
+    ``path`` must be relative to the repository root. Returns None when the
+    object doesn't exist at that ref (e.g. a newly added lock file) or the ref
+    can't be resolved — callers treat None as "can't diff, fall back".
+    """
+    try:
+        result = subprocess.run(
+            ["git", "show", f"{ref}:{path}"],
+            capture_output=True,
+            text=True,
+            cwd=repo_root,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError("git command timed out after 30 seconds") from e
+    if result.returncode != 0:
+        logger.debug("git show %s:%s failed: %s", ref, path, result.stderr.strip())
+        return None
+    return result.stdout
+
+
 def normalize_extensions(raw: list[str] | None) -> set[str]:
     """Normalize a list of extension strings into a lowercase, dot-prefixed set.
 
