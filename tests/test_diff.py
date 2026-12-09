@@ -83,6 +83,14 @@ class TestGetChangedFiles:
             get_changed_files("abc")
 
     @patch("difftrace.diff.subprocess.run")
+    def test_other_git_failure_is_runtime_error(self, mock_run):
+        mock_run.return_value.returncode = 128
+        mock_run.return_value.stdout = ""
+        mock_run.return_value.stderr = "fatal: something else broke"
+        with pytest.raises(RuntimeError, match="git diff failed: fatal: something"):
+            get_changed_files("origin/main")
+
+    @patch("difftrace.diff.subprocess.run")
     def test_no_merge_base_hint(self, mock_run):
         mock_run.return_value.returncode = 128
         mock_run.return_value.stdout = ""

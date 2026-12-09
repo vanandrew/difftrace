@@ -136,3 +136,15 @@ def test_action_run_blocks_take_inputs_from_env(value):
 def test_action_installs_difftrace_with_a_supported_python():
     """A job-wide UV_PYTHON below 3.11 must not break the install."""
     assert "uv tool install --python '>=3.11'" in ACTION_YML.read_text()
+
+
+def test_script_entry_point_in_process(monkeypatch, capsys):
+    """Run the file as __main__ in-process, as the action does in a subprocess."""
+    import io
+    import runpy
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(_single(["api", "core"]))))
+    runpy.run_path(_action.__file__, run_name="__main__")
+    lines = capsys.readouterr().out.splitlines()
+    assert "has_affected=true" in lines
+    assert "count=2" in lines

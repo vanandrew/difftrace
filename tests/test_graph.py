@@ -549,3 +549,47 @@ source = { editable = "tools/mytool" }
         graph = parse_lock_file(lock)
         assert graph.root_requirements == {"mytool"}
         assert graph.root_only_nodes() == {"mytool"}
+
+
+class TestMalformedEntries:
+    """Entries uv never writes, but that must not crash parsing."""
+
+    LOCK = """\
+version = 1
+
+[manifest]
+members = ["api"]
+
+[[package]]
+name = "api"
+version = "0.1"
+source = { editable = "packages/api" }
+dependencies = [{ name = "requests" }, { marker = "python_version < '3'" }]
+
+[[package]]
+version = "9.9"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "requests"
+version = "2.31.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = { url = "not-a-list" }
+"""
+
+    def test_nameless_entries_are_skipped(self, tmp_path):
+        lock = tmp_path / "uv.lock"
+        lock.write_text(self.LOCK)
+        assert set(parse_lock_file(lock).packages) == {"api"}
+        full = parse_full_lock(self.LOCK)
+        assert set(full.fingerprints) == {"api", "requests"}
+        assert full.forward["api"] == {"requests"}
+
+
+def test_true_case_returns_unreadable_paths_unchanged():
+    from pathlib import Path
+
+    from difftrace.graph import _true_case
+
+    missing = Path("/difftrace-no-such-dir/a/b")
+    assert _true_case(missing) == missing

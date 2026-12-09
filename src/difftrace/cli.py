@@ -282,12 +282,17 @@ def _path_dependency_matchers(ws: Workspace, git_root: Path) -> list[WorkspacePa
     return sort_packages_for_matching(out)
 
 
-def _lock_rel(ws: Workspace, git_root: Path) -> str | None:
-    """The lock file's real path relative to the git root, or None if outside."""
+def _git_rel(path: Path, git_root: Path) -> str | None:
+    """``path`` relative to the git root in git's ``/`` form, or None if outside."""
     try:
-        return ws.lock_path.relative_to(git_root).as_posix()
+        return path.relative_to(git_root).as_posix()
     except ValueError:
         return None
+
+
+def _lock_rel(ws: Workspace, git_root: Path) -> str | None:
+    """The lock file's real path relative to the git root, or None if outside."""
+    return _git_rel(ws.lock_path, git_root)
 
 
 def _members(ws: Workspace) -> dict[str, WorkspacePackage]:
@@ -533,11 +538,8 @@ def _apply_lock_scope(
         lock_rel = _lock_rel(ws, git_root)
         if lock_rel is None:
             continue  # outside the git root — can't diff via git
-        try:
-            link_rel = (ws.workspace_root / "uv.lock").relative_to(git_root).as_posix()
-        except ValueError:
-            link_rel = lock_rel
-        if link_rel != lock_rel and link_rel in changed_set:
+        link_rel = _git_rel(ws.workspace_root / "uv.lock", git_root)
+        if link_rel is not None and link_rel != lock_rel and link_rel in changed_set:
             # The uv.lock symlink itself changed (pointed at another file):
             # there is no single base revision of "the lock" to diff.
             ws_directly[i] = set(reportable[i])

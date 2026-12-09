@@ -620,3 +620,31 @@ class TestThirdPassRegressions:
         write(repo, trigger, "3.12\n")
         commit(repo, "env")
         assert difftrace(repo, *lock_args(repo, "uv.lock"))["test_all"] is True
+
+
+class TestLockOutsideRepo:
+    def test_lock_outside_repo_is_skipped_safely(self, repo, tmp_path):
+        """A second lock outside the repository can't be diffed; it is ignored.
+
+        Also covers --lock-scope with one changed and one unchanged lock in the
+        repo: only the changed one is diffed.
+        """
+        outside = tmp_path / "elsewhere"
+        outside.mkdir()
+        (outside / "uv.lock").write_text(PATH_DEP_LOCK, encoding="utf-8")
+        write(repo, "python/uv.lock", TWO_PKG_LOCK)
+        write(repo, "python2/uv.lock", WORKER_LOCK)
+        commit(repo, "base")
+        git(repo, "branch", "base")
+        write(repo, "python/uv.lock", TWO_PKG_LOCK + "# relocked\n")
+        commit(repo, "relock")
+
+        result = difftrace(
+            repo,
+            *lock_args(repo, "python/uv.lock", "python2/uv.lock"),
+            "--lock-file",
+            str(outside / "uv.lock"),
+            "--lock-scope",
+        )
+        assert result["test_all"] is False
+        assert result["affected"] == []
