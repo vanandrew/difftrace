@@ -121,12 +121,16 @@ def analyze_lock_scope(
     # package's CI runs: fall back. Walking stops at other members, so a root
     # that merely depends on members doesn't swallow their dependencies.
     # The root's [manifest] dependency groups / requirements (a root without
-    # a [project] table) are the same kind of root-only tooling.
+    # a [project] table) are the same kind of root-only tooling. So is a
+    # change to a root's own entry: dropping pytest from its dev group while a
+    # member still uses pytest changes only the root's fingerprint.
     roots = base.root_members | current.root_members
     root_reqs = (base.root_requirements | current.root_requirements) - members
     if roots or root_reqs:
-        root_only = root_reqs | reachable_stopping_at(
-            roots | root_reqs, forward, members - roots
+        root_only = (
+            roots
+            | root_reqs
+            | reachable_stopping_at(roots | root_reqs, forward, members - roots)
         )
         if changed & root_only:
             return LockScopeVerdict(fall_back=True, changed_packages=changed)

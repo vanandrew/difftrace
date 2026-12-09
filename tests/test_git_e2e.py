@@ -648,3 +648,98 @@ class TestLockOutsideRepo:
         )
         assert result["test_all"] is False
         assert result["affected"] == []
+
+
+THROUGH_REGISTRY_LOCK = """\
+version = 1
+
+[manifest]
+members = ["app", "worker"]
+
+[[package]]
+name = "app"
+version = "0.1"
+source = { editable = "packages/app" }
+dependencies = [{ name = "requests" }]
+
+[[package]]
+name = "worker"
+version = "0.1"
+source = { editable = "packages/worker" }
+dependencies = [{ name = "urllib3" }]
+
+[[package]]
+name = "requests"
+version = "2.31.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [{ name = "urllib3" }]
+
+[[package]]
+name = "urllib3"
+version = "2.0.0"
+source = { editable = "libs/urllib3" }
+"""
+
+
+class TestCopilotReviewRegressions:
+    """Follow-ups to the review of #17: each of these reported too little."""
+
+    @pytest.mark.parametrize("scoped", [False, True])
+    def test_custom_named_lock_symlink_retarget_affects_everything(self, repo, scoped):
+        write(repo, "locks/a.lock", TWO_PKG_LOCK)
+        write(repo, "locks/b.lock", TWO_PKG_LOCK)
+        (repo / "custom.lock").symlink_to("locks/a.lock")
+        commit(repo, "base")
+        git(repo, "branch", "base")
+        (repo / "custom.lock").unlink()
+        (repo / "custom.lock").symlink_to("locks/b.lock")
+        commit(repo, "retarget")
+        extra = ["--lock-scope"] if scoped else []
+        result = difftrace(repo, *lock_args(repo, "custom.lock"), *extra)
+        assert result["test_all"] is True
+        assert result["affected"] == ["api", "core"]
+
+    def test_lock_symlink_retargeted_outside_repo_under_lock_scope(
+        self, repo, tmp_path
+    ):
+        outside = tmp_path / "elsewhere"
+        outside.mkdir()
+        (outside / "uv.lock").write_text(TWO_PKG_LOCK, encoding="utf-8")
+        write(repo, "locks/uv.lock", TWO_PKG_LOCK)
+        (repo / "uv.lock").symlink_to("locks/uv.lock")
+        commit(repo, "base")
+        git(repo, "branch", "base")
+        (repo / "uv.lock").unlink()
+        (repo / "uv.lock").symlink_to(outside / "uv.lock")
+        commit(repo, "retarget outside")
+        result = difftrace(repo, *lock_args(repo, "uv.lock"), "--lock-scope")
+        assert result["test_all"] is True
+        assert result["affected"] == ["api", "core"]
+
+    def test_path_dependency_reached_through_registry_package(self, repo):
+        """app → requests → local urllib3 still reaches app."""
+        write(repo, "uv.lock", THROUGH_REGISTRY_LOCK)
+        write(repo, "libs/urllib3/connection.py")
+        commit(repo, "base")
+        git(repo, "branch", "base")
+        write(repo, "libs/urllib3/connection.py", "changed\n")
+        commit(repo, "urllib3")
+        result = difftrace(repo, *lock_args(repo, "uv.lock"))
+        assert result["test_all"] is False
+        assert result["affected"] == ["app", "worker"]
+
+    def test_workspaces_sharing_one_lock_through_symlinks(self, repo):
+        write(repo, "locks/uv.lock", TWO_PKG_LOCK)
+        for ws in ("python", "python2"):
+            (repo / ws).mkdir()
+            (repo / ws / "uv.lock").symlink_to("../locks/uv.lock")
+        commit(repo, "base")
+        git(repo, "branch", "base")
+        write(repo, "python2/packages/core/x.py")
+        commit(repo, "change")
+        result = difftrace(repo, *lock_args(repo, "python/uv.lock", "python2/uv.lock"))
+        assert result["workspaces"] == ["python", "python2"]
+        assert result["affected"] == [
+            {"name": "api", "workspace": "python2"},
+            {"name": "core", "workspace": "python2"},
+        ]

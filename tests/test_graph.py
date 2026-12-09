@@ -593,3 +593,49 @@ def test_true_case_returns_unreadable_paths_unchanged():
 
     missing = Path("/difftrace-no-such-dir/a/b")
     assert _true_case(missing) == missing
+
+
+class TestCopilotReviewRegressions:
+    def test_edges_through_non_local_packages_are_collapsed(self, tmp_path):
+        lock = tmp_path / "uv.lock"
+        lock.write_text(
+            'version = 1\n\n[manifest]\nmembers = ["app"]\n'
+            'dependency-groups = { dev = [{ name = "pytest" }] }\n\n'
+            '[[package]]\nname = "app"\nversion = "0.1"\n'
+            'source = { editable = "packages/app" }\n'
+            'dependencies = [{ name = "requests" }]\n\n'
+            '[[package]]\nname = "requests"\nversion = "2.31.0"\n'
+            'source = { registry = "https://pypi.org/simple" }\n'
+            'dependencies = [{ name = "urllib3" }]\n\n'
+            '[[package]]\nname = "pytest"\nversion = "8.0"\n'
+            'source = { registry = "https://pypi.org/simple" }\n'
+            'dependencies = [{ name = "plugin" }]\n\n'
+            '[[package]]\nname = "plugin"\nversion = "0.1"\n'
+            'source = { editable = "tools/plugin" }\n\n'
+            '[[package]]\nname = "urllib3"\nversion = "2.0"\n'
+            'source = { editable = "libs/urllib3" }\n'
+        )
+        graph = parse_lock_file(lock)
+        assert set(graph.packages) == {"app", "plugin", "urllib3"}
+        assert graph.forward["app"] == {"urllib3"}
+        assert graph.reverse["urllib3"] == {"app"}
+        assert graph.root_requirements == {"plugin"}
+
+    def test_workspaces_sharing_a_symlinked_lock_are_both_kept(self, tmp_path):
+        shared = tmp_path / "locks" / "uv.lock"
+        shared.parent.mkdir()
+        shared.write_text(
+            'version = 1\n\n[manifest]\nmembers = ["a"]\n\n'
+            '[[package]]\nname = "a"\nversion = "0.1"\n'
+            'source = { editable = "packages/a" }\n'
+        )
+        links = []
+        for ws in ("python", "python2"):
+            (tmp_path / ws).mkdir()
+            link = tmp_path / ws / "uv.lock"
+            link.symlink_to(shared)
+            links.append(link)
+        workspaces = load_workspaces([*links, links[0]])
+        assert [w.workspace_root.name for w in workspaces] == ["python", "python2"]
+        assert workspaces[0].lock_path == workspaces[1].lock_path
+        assert workspaces[1].link_path == links[1].parent.resolve() / "uv.lock"
