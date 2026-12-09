@@ -1,0 +1,19 @@
+[project]
+name = "app"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["core[fast]"]
+
+[dependency-groups]
+test = ["helper"]
+
+[tool.uv]
+default-groups = ["test"]
+
+[tool.uv.sources]
+core = { workspace = true }
+helper = { workspace = true }
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
