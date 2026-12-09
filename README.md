@@ -65,7 +65,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0  # required: difftrace needs history to diff against
-      - uses: vanandrew/difftrace@v1.6.0
+      - uses: vanandrew/difftrace@v1.6.1
         id: diff
 
   test:
@@ -132,7 +132,7 @@ For the same reason, when the action has to fall back to `origin/<default branch
 To override it:
 
 ```yaml
-- uses: vanandrew/difftrace@v1.6.0
+- uses: vanandrew/difftrace@v1.6.1
   with:
     base: origin/develop
 ```
@@ -181,7 +181,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: vanandrew/difftrace@v1.6.0
+      - uses: vanandrew/difftrace@v1.6.1
         id: diff
         with:
           lock-file: |
