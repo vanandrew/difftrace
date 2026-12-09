@@ -252,6 +252,66 @@ source = { registry = "https://pypi.org/simple" }
 """
 
 
+PATH_DEP_LOCK = """\
+version = 1
+
+[manifest]
+members = ["app", "root"]
+
+[[package]]
+name = "app"
+version = "0.1"
+source = { editable = "packages/app" }
+dependencies = [{ name = "util" }, { name = "requests" }, { name = "vendored" }]
+
+[[package]]
+name = "root"
+version = "0"
+source = { virtual = "." }
+
+[[package]]
+name = "util"
+version = "0.1"
+source = { editable = "libs/util/" }
+
+[[package]]
+name = "vendored"
+version = "0.1"
+source = { directory = "../outside/vendored" }
+
+[[package]]
+name = "requests"
+version = "2.31.0"
+source = { registry = "https://pypi.org/simple" }
+"""
+
+
+class TestPathDependencies:
+    def test_local_non_members_are_graph_nodes(self, tmp_path):
+        lock = tmp_path / "uv.lock"
+        lock.write_text(PATH_DEP_LOCK)
+        graph = parse_lock_file(lock)
+        assert set(graph.packages) == {"app", "root", "util", "vendored"}
+        assert graph.packages["util"].is_member is False
+        assert graph.packages["util"].source_path == "libs/util"
+        assert graph.packages["vendored"].source_path == "../outside/vendored"
+        assert graph.packages["app"].is_member is True
+        # Registry packages stay out of the member graph.
+        assert graph.forward["app"] == {"util", "vendored"}
+        assert graph.reverse["util"] == {"app"}
+
+    def test_reportable_excludes_path_deps_and_root(self, tmp_path):
+        lock = tmp_path / "uv.lock"
+        lock.write_text(PATH_DEP_LOCK)
+        assert parse_lock_file(lock).reportable() == {"app"}
+
+    def test_non_utf8_lock_raises_value_error(self, tmp_path):
+        lock = tmp_path / "uv.lock"
+        lock.write_bytes(b"version = 1\n# \xff\n")
+        with pytest.raises(ValueError, match="not valid UTF-8"):
+            parse_lock_file(lock)
+
+
 class TestParseFullLock:
     def test_includes_third_party_nodes(self):
         full = parse_full_lock(FULL_LOCK)
@@ -373,3 +433,119 @@ class TestLoadWorkspaces:
         workspaces = load_workspaces([tree["py2_lock"], tree["py_lock"]])
         assert workspaces[0].workspace_root.name == "python2"
         assert workspaces[1].workspace_root.name == "python"
+
+
+class TestThirdPassGraph:
+    def test_extra_requested_by_dependent_is_an_edge_under_no_optional(self, tmp_path):
+        lock = tmp_path / "uv.lock"
+        lock.write_text("""\
+version = 1
+
+[manifest]
+members = ["a", "b", "c"]
+
+[[package]]
+name = "a"
+version = "0.1"
+source = { editable = "packages/a" }
+
+[package.optional-dependencies]
+x = [{ name = "c" }]
+
+[[package]]
+name = "b"
+version = "0.1"
+source = { editable = "packages/b" }
+dependencies = [{ name = "a", extra = ["x"] }]
+
+[[package]]
+name = "c"
+version = "0.1"
+source = { editable = "packages/c" }
+""")
+        graph = parse_lock_file(lock, include_optional=False)
+        assert graph.forward["b"] == {"a", "c"}
+        assert "c" not in graph.forward.get("a", set())
+
+    def test_marker_split_path_dependency_keeps_every_source(self, tmp_path):
+        lock = tmp_path / "uv.lock"
+        lock.write_text("""\
+version = 1
+
+[manifest]
+members = ["api"]
+
+[[package]]
+name = "api"
+version = "0.1"
+source = { editable = "packages/api" }
+dependencies = [
+    { name = "util", marker = "sys_platform == 'linux'" },
+    { name = "util", marker = "sys_platform != 'linux'" },
+]
+
+[[package]]
+name = "util"
+version = "0.1.0"
+source = { directory = "libs/util-linux" }
+
+[[package]]
+name = "util"
+version = "0.1.0"
+source = { directory = "libs/util-other" }
+""")
+        util = parse_lock_file(lock).packages["util"]
+        assert {util.source_path, *util.extra_source_paths} == {
+            "libs/util-linux",
+            "libs/util-other",
+        }
+
+    def test_local_wheel_path_source_is_a_node(self, tmp_path):
+        lock = tmp_path / "uv.lock"
+        lock.write_text("""\
+version = 1
+
+[manifest]
+members = ["api"]
+
+[[package]]
+name = "api"
+version = "0.1"
+source = { editable = "packages/api" }
+dependencies = [{ name = "vend" }]
+
+[[package]]
+name = "vend"
+version = "0.1.0"
+source = { path = "vendor/vend-0.1.0-py3-none-any.whl" }
+""")
+        graph = parse_lock_file(lock)
+        assert (
+            graph.packages["vend"].source_path == "vendor/vend-0.1.0-py3-none-any.whl"
+        )
+        assert graph.reverse["vend"] == {"api"}
+
+    def test_root_only_nodes_from_manifest_dev_group(self, tmp_path):
+        lock = tmp_path / "uv.lock"
+        lock.write_text("""\
+version = 1
+
+[manifest]
+members = ["api"]
+
+[manifest.dependency-groups]
+dev = [{ name = "mytool", editable = "tools/mytool" }]
+
+[[package]]
+name = "api"
+version = "0.1"
+source = { editable = "packages/api" }
+
+[[package]]
+name = "mytool"
+version = "0.1"
+source = { editable = "tools/mytool" }
+""")
+        graph = parse_lock_file(lock)
+        assert graph.root_requirements == {"mytool"}
+        assert graph.root_only_nodes() == {"mytool"}

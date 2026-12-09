@@ -4,7 +4,7 @@ import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from difftrace.graph import FullLock, parse_full_lock
+from difftrace.graph import FullLock, parse_full_lock, reachable_stopping_at
 from difftrace.traverse import find_affected_packages
 
 logger = logging.getLogger(__name__)
@@ -114,6 +114,22 @@ def analyze_lock_scope(
     member_reachable = find_affected_packages(members, forward)
     if changed - member_reachable:
         return LockScopeVerdict(fall_back=True, changed_packages=changed)
+
+    # A root package (a root [project] or virtual root, source ".") is never
+    # reported, so a change only it reaches would map to nothing. Its own
+    # dependencies, e.g. pytest in the root's dev group, are the tooling every
+    # package's CI runs: fall back. Walking stops at other members, so a root
+    # that merely depends on members doesn't swallow their dependencies.
+    # The root's [manifest] dependency groups / requirements (a root without
+    # a [project] table) are the same kind of root-only tooling.
+    roots = base.root_members | current.root_members
+    root_reqs = (base.root_requirements | current.root_requirements) - members
+    if roots or root_reqs:
+        root_only = root_reqs | reachable_stopping_at(
+            roots | root_reqs, forward, members - roots
+        )
+        if changed & root_only:
+            return LockScopeVerdict(fall_back=True, changed_packages=changed)
 
     reached = find_affected_packages(changed, reverse)
     return LockScopeVerdict(

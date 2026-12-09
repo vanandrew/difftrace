@@ -11,11 +11,11 @@ inputs:
     required: false
     default: "uv.lock"
   exclude-packages:
-    description: "Comma-separated list of packages to exclude from the affected set"
+    description: "Comma- or newline-separated list of packages to exclude from the affected set. Use workspace/name to exclude from one workspace only."
     required: false
     default: ""
   exclude-extensions:
-    description: "Comma-separated list of file extensions to ignore in the diff (e.g. '.md,.txt'). Leading dot optional, case-insensitive."
+    description: "Comma- or newline-separated list of file extensions to ignore in the diff (e.g. '.md,.txt'). Leading dot optional, case-insensitive."
     required: false
     default: ""
   no-dev:
@@ -39,7 +39,7 @@ inputs:
     required: false
     default: "false"
   root-triggers:
-    description: "Comma-separated list of additional file/dir patterns that trigger test_all (e.g. 'Dockerfile,docker/'). Append / for directory prefixes."
+    description: "Comma- or newline-separated list of additional file/dir patterns that trigger test_all (e.g. 'Dockerfile,docker/'). Append / for directory prefixes; globs work."
     required: false
     default: ""
   verbose:
@@ -65,68 +65,147 @@ branding:
   icon: "git-branch"
   color: "orange"
 
+# Every input and context value reaches the scripts through `env:`, never as a
+# `${{ }}` expression inside `run:`. Expressions are pasted into the script
+# before bash parses it, so a value containing shell syntax would run as code.
 runs:
   using: "composite"
   steps:
     - name: Set up uv
-      uses: astral-sh/setup-uv@v8.0.0
+      uses: astral-sh/setup-uv@v10.4.2
       with:
         enable-cache: true
 
     - name: Install difftrace
       shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
       run: |
+        set -euo pipefail
         echo "::group::Install difftrace"
-        echo "Action path: ${{ github.action_path }}"
-        uv tool install "${{ github.action_path }}"
-        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-        echo "Installed version: $("$HOME/.local/bin/difftrace" --version 2>/dev/null || echo 'unknown')"
+        echo "Action path: $ACTION_PATH"
+        # --reinstall: a persistent (self-hosted) runner may still hold an
+        # older difftrace from a previous job. --python: the job may export
+        # UV_PYTHON (e.g. setup-uv's python-version) below difftrace's minimum;
+        # difftrace's own interpreter is independent of the project's.
+        uv tool install --python '>=3.11' --reinstall "$ACTION_PATH"
+        BIN_DIR="$(uv tool dir --bin)"
+        echo "$BIN_DIR" >> "$GITHUB_PATH"
+        echo "Installed version: $("$BIN_DIR/difftrace" --version 2>/dev/null || echo 'unknown')"
         echo "::endgroup::"
 
     - name: Resolve base ref
       id: resolve-base
       shell: bash
+      env:
+        INPUT_BASE: ${{ inputs.base }}
+        EVENT_NAME: ${{ github.event_name }}
+        PR_BASE_REF: ${{ github.base_ref }}
+        PUSH_BEFORE: ${{ github.event.before }}
+        MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       run: |
-        if [ -n "${{ inputs.base }}" ]; then
-          echo "base=${{ inputs.base }}" >> "$GITHUB_OUTPUT"
-          echo "Using explicit base ref: ${{ inputs.base }}"
-        elif [ "${{ github.event_name }}" = "pull_request" ]; then
-          echo "base=origin/${{ github.base_ref }}" >> "$GITHUB_OUTPUT"
-          echo "Auto-detected base ref for pull_request: origin/${{ github.base_ref }}"
-        elif [ "${{ github.event_name }}" = "push" ]; then
-          BEFORE="${{ github.event.before }}"
-          NULL_SHA="0000000000000000000000000000000000000000"
-          if [ "$BEFORE" = "$NULL_SHA" ]; then
-            echo "base=origin/${{ github.event.repository.default_branch }}" >> "$GITHUB_OUTPUT"
-            echo "::warning::First push to branch — falling back to origin/${{ github.event.repository.default_branch }}"
-          else
-            echo "base=$BEFORE" >> "$GITHUB_OUTPUT"
-            echo "Auto-detected base ref for push: $BEFORE"
-          fi
+        set -euo pipefail
+        NULL_SHA="0000000000000000000000000000000000000000"
+        FALLBACK="origin/${DEFAULT_BRANCH:-main}"
+        fallback_reason=""
+        if [ -n "$INPUT_BASE" ]; then
+          base="$INPUT_BASE"
+          echo "Using explicit base ref: $base"
         else
-          echo "base=origin/${{ github.event.repository.default_branch }}" >> "$GITHUB_OUTPUT"
-          echo "Falling back to origin/${{ github.event.repository.default_branch }}"
+          case "$EVENT_NAME" in
+            pull_request|pull_request_target)
+              base="origin/$PR_BASE_REF"
+              echo "Auto-detected base ref for $EVENT_NAME: $base"
+              ;;
+            merge_group)
+              base="$MERGE_GROUP_BASE_SHA"
+              echo "Auto-detected base ref for merge_group: $base"
+              ;;
+            push)
+              if [ -z "$PUSH_BEFORE" ] || [ "$PUSH_BEFORE" = "$NULL_SHA" ]; then
+                base="$FALLBACK"
+                fallback_reason="First push to branch"
+              elif ! git cat-file -e "$PUSH_BEFORE^{commit}" 2>/dev/null; then
+                # A force-push leaves the old tip unreachable, so even a full
+                # clone doesn't contain it.
+                base="$FALLBACK"
+                fallback_reason="Pre-push commit $PUSH_BEFORE is not in the clone (force-push?)"
+              else
+                base="$PUSH_BEFORE"
+                echo "Auto-detected base ref for push: $base"
+              fi
+              ;;
+            *)
+              base="$FALLBACK"
+              fallback_reason="No base ref for '$EVENT_NAME' events"
+              ;;
+          esac
         fi
+
+        # A fallback base that is HEAD itself (e.g. a force-push or scheduled
+        # run on the default branch) would diff to nothing and test nothing.
+        # Test everything instead.
+        force_test_all=false
+        if [ -n "$fallback_reason" ]; then
+          fallback_sha=$(git rev-parse --verify --quiet "$base^{commit}" || true)
+          if [ -z "$fallback_sha" ] || [ "$fallback_sha" = "$(git rev-parse HEAD)" ]; then
+            force_test_all=true
+            echo "::warning::$fallback_reason, and $base is HEAD or missing — testing all packages"
+          else
+            echo "::warning::$fallback_reason — falling back to $base"
+          fi
+        fi
+        case "$base" in
+          "")
+            echo "::error::Could not determine a base ref; set the 'base' input"
+            exit 1
+            ;;
+          -*|*$'\n'*|*$'\r'*)
+            echo "::error::Invalid base ref: must be one line and not start with '-'"
+            exit 1
+            ;;
+        esac
+        echo "base=$base" >> "$GITHUB_OUTPUT"
+        echo "test_all=$force_test_all" >> "$GITHUB_OUTPUT"
 
     - name: Validate inputs
       shell: bash
+      env:
+        BASE: ${{ steps.resolve-base.outputs.base }}
+        INPUT_LOCK_FILE: ${{ inputs.lock-file }}
+        INPUT_EXCLUDE_PACKAGES: ${{ inputs.exclude-packages }}
+        INPUT_EXCLUDE_EXTENSIONS: ${{ inputs.exclude-extensions }}
+        INPUT_NO_DEV: ${{ inputs.no-dev }}
+        INPUT_NO_OPTIONAL: ${{ inputs.no-optional }}
+        INPUT_DIRECT_ONLY: ${{ inputs.direct-only }}
+        INPUT_TEST_ALL: ${{ inputs.test-all }}
+        INPUT_LOCK_SCOPE: ${{ inputs.lock-scope }}
+        INPUT_ROOT_TRIGGERS: ${{ inputs.root-triggers }}
+        INPUT_VERBOSE: ${{ inputs.verbose }}
       run: |
+        set -uo pipefail
         echo "::group::Validate inputs"
-        echo "base:               ${{ steps.resolve-base.outputs.base }}"
-        echo "lock-file:          ${{ inputs.lock-file }}"
-        echo "exclude-packages:   ${{ inputs.exclude-packages }}"
-        echo "exclude-extensions: ${{ inputs.exclude-extensions }}"
-        echo "no-dev:             ${{ inputs.no-dev }}"
-        echo "no-optional:        ${{ inputs.no-optional }}"
-        echo "direct-only:        ${{ inputs.direct-only }}"
-        echo "test-all:           ${{ inputs.test-all }}"
-        echo "lock-scope:         ${{ inputs.lock-scope }}"
-        echo "root-triggers:      ${{ inputs.root-triggers }}"
-        echo "verbose:            ${{ inputs.verbose }}"
+        echo "base:               $BASE"
+        echo "lock-file:          $INPUT_LOCK_FILE"
+        echo "exclude-packages:   $INPUT_EXCLUDE_PACKAGES"
+        echo "exclude-extensions: $INPUT_EXCLUDE_EXTENSIONS"
+        echo "no-dev:             $INPUT_NO_DEV"
+        echo "no-optional:        $INPUT_NO_OPTIONAL"
+        echo "direct-only:        $INPUT_DIRECT_ONLY"
+        echo "test-all:           $INPUT_TEST_ALL"
+        echo "lock-scope:         $INPUT_LOCK_SCOPE"
+        echo "root-triggers:      $INPUT_ROOT_TRIGGERS"
+        echo "verbose:            $INPUT_VERBOSE"
         echo ""
 
-        # Normalize newline- or comma-separated list → one lock file per line.
-        LOCK_FILES=$(printf '%s' "${{ inputs.lock-file }}" | tr ',\n' '\n\n' | sed '/^\s*$/d' | awk '{$1=$1};1')
+        # One entry per line from a comma- or newline-separated list, trimmed.
+        split_list() {
+          printf '%s\n' "$1" | tr ',\r' '\n\n' \
+            | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d'
+        }
+
+        LOCK_FILES=$(split_list "$INPUT_LOCK_FILE")
         if [ -z "$LOCK_FILES" ]; then
           echo "::error::No lock file provided"
           exit 1
@@ -136,135 +215,106 @@ runs:
             echo "::error::Lock file not found: $lf"
             exit 1
           fi
-          echo "Lock file OK:      $(realpath "$lf")"
+          echo "Lock file OK:      $lf"
         done <<< "$LOCK_FILES"
 
-        if ! git rev-parse --verify "${{ steps.resolve-base.outputs.base }}" >/dev/null 2>&1; then
-          echo "::warning::Base ref '${{ steps.resolve-base.outputs.base }}' cannot be resolved — difftrace may fail. Try 'git fetch' or checkout with fetch-depth: 0."
+        if ! git rev-parse --verify --quiet "$BASE^{commit}" >/dev/null; then
+          echo "::warning::Base ref '$BASE' cannot be resolved — difftrace may fail. Try 'git fetch' or checkout with fetch-depth: 0."
         else
-          base_sha=$(git rev-parse "${{ steps.resolve-base.outputs.base }}")
-          head_sha=$(git rev-parse HEAD)
-          echo "Base resolved to:  ${{ steps.resolve-base.outputs.base }} -> $base_sha"
-          echo "HEAD:              $head_sha"
+          echo "Base resolved to:  $BASE -> $(git rev-parse "$BASE^{commit}")"
+          echo "HEAD:              $(git rev-parse HEAD)"
           echo ""
-          echo "Changed files between base and HEAD:"
-          git diff --name-only "$base_sha" "$head_sha" | sed 's/^/  /' || echo "  (unable to compute diff)"
+          # Same comparison difftrace makes: against the merge base.
+          echo "Changed files since the merge base of base and HEAD:"
+          git diff --name-only --no-renames "$BASE...HEAD" -- | sed 's/^/  /' \
+            || echo "  (unable to compute diff)"
         fi
         echo "::endgroup::"
 
     - name: Run difftrace
       id: difftrace
       shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        BASE: ${{ steps.resolve-base.outputs.base }}
+        FALLBACK_TEST_ALL: ${{ steps.resolve-base.outputs.test_all }}
+        INPUT_LOCK_FILE: ${{ inputs.lock-file }}
+        INPUT_EXCLUDE_PACKAGES: ${{ inputs.exclude-packages }}
+        INPUT_EXCLUDE_EXTENSIONS: ${{ inputs.exclude-extensions }}
+        INPUT_NO_DEV: ${{ inputs.no-dev }}
+        INPUT_NO_OPTIONAL: ${{ inputs.no-optional }}
+        INPUT_DIRECT_ONLY: ${{ inputs.direct-only }}
+        INPUT_TEST_ALL: ${{ inputs.test-all }}
+        INPUT_LOCK_SCOPE: ${{ inputs.lock-scope }}
+        INPUT_ROOT_TRIGGERS: ${{ inputs.root-triggers }}
+        INPUT_VERBOSE: ${{ inputs.verbose }}
       run: |
         set -euo pipefail
 
-        echo "::group::Build difftrace flags"
-        LOCK_FILES=$(printf '%s' "${{ inputs.lock-file }}" | tr ',\n' '\n\n' | sed '/^\s*$/d' | awk '{$1=$1};1')
-        LOCK_ARGS=()
-        while IFS= read -r lf; do
-          LOCK_ARGS+=(--lock-file "$lf")
-        done <<< "$LOCK_FILES"
+        split_list() {
+          printf '%s\n' "$1" | tr ',\r' '\n\n' \
+            | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^$/d'
+        }
 
-        FLAGS=""
-        if [ -n "${{ inputs.exclude-packages }}" ]; then
-          IFS=',' read -ra PKGS <<< "${{ inputs.exclude-packages }}"
-          for pkg in "${PKGS[@]}"; do
-            pkg=$(echo "$pkg" | xargs)
-            if [ -n "$pkg" ]; then
-              FLAGS="$FLAGS --exclude $pkg"
-            fi
-          done
+        # Arguments go in an array and use --flag=value, so values are never
+        # word-split, glob-expanded (a '*.cfg' root trigger stays a glob), or
+        # mistaken for options.
+        ARGS=("--base=$BASE" --json)
+        add_each() {  # add_each FLAG LIST → FLAG=item for each list item
+          local v
+          while IFS= read -r v; do ARGS+=("$1=$v"); done < <(split_list "$2")
+        }
+        add_each --lock-file "$INPUT_LOCK_FILE"
+        add_each --exclude "$INPUT_EXCLUDE_PACKAGES"
+        add_each --exclude-ext "$INPUT_EXCLUDE_EXTENSIONS"
+        add_each --root-trigger "$INPUT_ROOT_TRIGGERS"
+        if [ "$INPUT_NO_DEV" = "true" ]; then ARGS+=(--no-dev); fi
+        if [ "$INPUT_NO_OPTIONAL" = "true" ]; then ARGS+=(--no-optional); fi
+        if [ "$INPUT_DIRECT_ONLY" = "true" ]; then ARGS+=(--direct-only); fi
+        if [ "$INPUT_TEST_ALL" = "true" ] || [ "$FALLBACK_TEST_ALL" = "true" ]; then
+          ARGS+=(--test-all)
         fi
-        if [ -n "${{ inputs.exclude-extensions }}" ]; then
-          IFS=',' read -ra EXTS <<< "${{ inputs.exclude-extensions }}"
-          for ext in "${EXTS[@]}"; do
-            ext=$(echo "$ext" | xargs)
-            if [ -n "$ext" ]; then
-              FLAGS="$FLAGS --exclude-ext $ext"
-            fi
-          done
-        fi
-        if [ "${{ inputs.no-dev }}" = "true" ]; then
-          FLAGS="$FLAGS --no-dev"
-        fi
-        if [ "${{ inputs.no-optional }}" = "true" ]; then
-          FLAGS="$FLAGS --no-optional"
-        fi
-        if [ "${{ inputs.direct-only }}" = "true" ]; then
-          FLAGS="$FLAGS --direct-only"
-        fi
-        if [ "${{ inputs.test-all }}" = "true" ]; then
-          FLAGS="$FLAGS --test-all"
-        fi
-        if [ "${{ inputs.lock-scope }}" = "true" ]; then
-          FLAGS="$FLAGS --lock-scope"
-        fi
-        if [ -n "${{ inputs.root-triggers }}" ]; then
-          IFS=',' read -ra TRIGGERS <<< "${{ inputs.root-triggers }}"
-          for trigger in "${TRIGGERS[@]}"; do
-            trigger=$(echo "$trigger" | xargs)
-            if [ -n "$trigger" ]; then
-              FLAGS="$FLAGS --root-trigger $trigger"
-            fi
-          done
-        fi
-        if [ "${{ inputs.verbose }}" = "true" ]; then
-          FLAGS="$FLAGS --verbose"
-        fi
-        echo "Command: difftrace --base \"${{ steps.resolve-base.outputs.base }}\" ${LOCK_ARGS[*]} $FLAGS --json"
-        echo "::endgroup::"
+        if [ "$INPUT_LOCK_SCOPE" = "true" ]; then ARGS+=(--lock-scope); fi
+        if [ "$INPUT_VERBOSE" = "true" ]; then ARGS+=(--verbose); fi
 
         echo "::group::Run difftrace"
-        result=$(difftrace --base "${{ steps.resolve-base.outputs.base }}" "${LOCK_ARGS[@]}" $FLAGS --json)
-        echo "Raw result:"
-        echo "$result" | python3 -m json.tool || echo "$result"
+        printf 'Command: difftrace'
+        printf ' %q' "${ARGS[@]}"
+        printf '\n'
+        result=$(difftrace "${ARGS[@]}")
+        echo "Raw result: $result"
         echo "::endgroup::"
 
         echo "::group::Compute outputs"
-        _dt_out=$(mktemp)
-        DIFFTRACE_RESULT="$result" python3 > "$_dt_out" <<'PY'
-        import os, json
-        data = json.loads(os.environ['DIFFTRACE_RESULT'])
-        aff = data['affected']
-        if aff and isinstance(aff[0], dict):
-            affected = [(e['workspace'] + '/' + e['name']) if e['workspace'] else e['name'] for e in aff]
-            matrix = {'include': [{'package': e['name'], 'workspace': e['workspace']} for e in aff]}
-        else:
-            affected = aff
-            matrix = {'package': aff}
-        print(json.dumps(affected))
-        print(json.dumps(matrix))
-        print(str(data['test_all']).lower())
-        print(len(aff))
-        PY
-        { read -r affected; read -r matrix; read -r test_all; read -r count; } < "$_dt_out"
-        rm -f "$_dt_out"
-
-        if [ "$affected" = "[]" ]; then
-          has_affected="false"
-        else
-          has_affected="true"
-        fi
-
+        # --no-project: run the stdlib-only script without touching the
+        # caller's project environment.
+        outputs=$(printf '%s' "$result" \
+          | uv run --no-project --quiet "$ACTION_PATH/src/difftrace/_action.py")
+        printf '%s\n' "$outputs" >> "$GITHUB_OUTPUT"
+        affected="" matrix="" has_affected="" test_all="" count=""
+        while IFS='=' read -r key value; do
+          case "$key" in
+            affected) affected="$value" ;;
+            matrix) matrix="$value" ;;
+            has_affected) has_affected="$value" ;;
+            test_all) test_all="$value" ;;
+            count) count="$value" ;;
+          esac
+        done <<< "$outputs"
         echo "affected:     $affected"
         echo "matrix:       $matrix"
         echo "has_affected: $has_affected"
         echo "test_all:     $test_all"
         echo "count:        $count"
-
-        echo "affected=$affected" >> "$GITHUB_OUTPUT"
-        echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-        echo "has_affected=$has_affected" >> "$GITHUB_OUTPUT"
-        echo "test_all=$test_all" >> "$GITHUB_OUTPUT"
         echo "::endgroup::"
 
-        LOCK_FILES_SUMMARY=$(printf '%s' "$LOCK_FILES" | tr '\n' ' ')
+        LOCK_FILES_SUMMARY=$(split_list "$INPUT_LOCK_FILE" | tr '\n' ' ')
         {
           echo "### difftrace"
           echo ""
           echo "| output | value |"
           echo "| --- | --- |"
-          echo "| base | \`${{ steps.resolve-base.outputs.base }}\` |"
+          echo "| base | \`$BASE\` |"
           echo "| lock-files | \`$LOCK_FILES_SUMMARY\` |"
           echo "| has_affected | \`$has_affected\` |"
           echo "| test_all | \`$test_all\` |"

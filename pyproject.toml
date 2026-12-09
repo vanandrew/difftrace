@@ -11,7 +11,7 @@ license = "MIT"
 requires-python = ">=3.11"
 authors = [{ name = "Andrew Van" }]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
@@ -21,6 +21,11 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
 ]
+
+[project.urls]
+Homepage = "https://github.com/vanandrew/difftrace"
+Issues = "https://github.com/vanandrew/difftrace/issues"
+Changelog = "https://github.com/vanandrew/difftrace/releases"
 
 [project.scripts]
 difftrace = "difftrace.cli:main"
@@ -39,8 +44,8 @@ packages = ["src/difftrace"]
 testpaths = ["tests"]
 
 [tool.ruff]
-target-version = "py311"  # adjust to your minimum supported Python version
-line-length = 88          # matches Black's default
+target-version = "py311"
+line-length = 88
 src = ["src", "tests"]
 exclude = ["src/difftrace/_version.py"]
 
