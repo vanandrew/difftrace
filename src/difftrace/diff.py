@@ -11,8 +11,30 @@ from difftrace.graph import Workspace, WorkspacePackage
 logger = logging.getLogger(__name__)
 
 # Default files/dirs at the workspace root that trigger testing all packages.
-DEFAULT_ROOT_TRIGGERS = {"pyproject.toml", "uv.lock"}
+# .python-version(s) pick the interpreter and uv.toml configures uv for every
+# package, and changing either need not touch uv.lock.
+DEFAULT_ROOT_TRIGGERS = {
+    "pyproject.toml",
+    "uv.lock",
+    "uv.toml",
+    ".python-version",
+    ".python-versions",
+}
 DEFAULT_DIR_TRIGGERS = {".github/"}
+
+
+def _validate_ref(ref: str) -> None:
+    """Reject refs git would misread.
+
+    A ref starting with ``-`` would be parsed as an option (``--output=...``
+    makes ``git diff`` write a file), so it is refused outright.
+    """
+    if not ref or not ref.strip():
+        raise ValueError("base_ref must not be empty")
+    if "\x00" in ref:
+        raise ValueError("base_ref must not contain null bytes")
+    if ref.startswith("-"):
+        raise ValueError(f"base_ref must not start with '-': {ref!r}")
 
 
 def get_git_root(cwd: Path | None = None) -> Path:
@@ -55,10 +77,7 @@ def get_changed_files(base_ref: str, repo_root: Path | None = None) -> list[str]
 
     Returns paths relative to the git root.
     """
-    if not base_ref or not base_ref.strip():
-        raise ValueError("base_ref must not be empty")
-    if "\x00" in base_ref:
-        raise ValueError("base_ref must not contain null bytes")
+    _validate_ref(base_ref)
 
     # Warn if base_ref and HEAD resolve to the same commit (empty diff).
     base_sha = _resolve_sha(base_ref, cwd=repo_root)
@@ -73,8 +92,59 @@ def get_changed_files(base_ref: str, repo_root: Path | None = None) -> list[str]
         )
 
     try:
+        # --no-renames: a rename is reported as a delete plus an add, so a file
+        # moved between packages marks both. -z: paths are NUL-separated and
+        # never C-quoted, so non-ASCII or otherwise unusual names come through
+        # verbatim instead of as "caf\303\251.py".
         result = subprocess.run(
-            ["git", "diff", "--name-only", f"{base_ref}...HEAD"],
+            ["git", "diff", "--name-only", "--no-renames", "-z", f"{base_ref}...HEAD"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=repo_root,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError("git command timed out after 30 seconds") from e
+    if result.returncode != 0:
+        stderr = result.stderr.strip()
+        unresolvable = (
+            "unknown revision",
+            "bad revision",
+            "invalid symmetric difference",
+            "not a git repository",
+        )
+        if any(s in stderr.lower() for s in unresolvable):
+            msg = (
+                f"Could not resolve ref '{base_ref}'. "
+                "Does the branch/ref exist? "
+                "Try 'git fetch' or use --base with a valid ref."
+            )
+            if "not a git repository" not in stderr:
+                msg += "\nIf running in CI, ensure you checkout with fetch-depth: 0."
+            raise ValueError(msg)
+        if "no merge base" in stderr:
+            raise ValueError(
+                f"'{base_ref}' and HEAD have no common ancestor. "
+                "If running in CI, ensure you checkout with fetch-depth: 0."
+            )
+        raise RuntimeError(f"git diff failed: {stderr}")
+    files = [f for f in result.stdout.split("\0") if f]
+    logger.debug("Changed files (%d): %s", len(files), files)
+    return files
+
+
+def get_merge_base(base_ref: str, repo_root: Path | None = None) -> str | None:
+    """Return the merge base of ``base_ref`` and HEAD, or None if there is none.
+
+    ``get_changed_files`` diffs ``base...HEAD``, which compares against this
+    commit; anything that compares file contents with the diff must use it
+    too, or changes made on the base branch since the fork leak in.
+    """
+    _validate_ref(base_ref)
+    try:
+        result = subprocess.run(
+            ["git", "merge-base", base_ref, "HEAD"],
             capture_output=True,
             text=True,
             cwd=repo_root,
@@ -83,20 +153,9 @@ def get_changed_files(base_ref: str, repo_root: Path | None = None) -> list[str]
     except subprocess.TimeoutExpired as e:
         raise RuntimeError("git command timed out after 30 seconds") from e
     if result.returncode != 0:
-        stderr = result.stderr.strip()
-        if "unknown revision" in stderr or "not a git repository" in stderr:
-            msg = (
-                f"Could not resolve ref '{base_ref}'. "
-                "Does the branch/ref exist? "
-                "Try 'git fetch' or use --base with a valid ref."
-            )
-            if "unknown revision" in stderr:
-                msg += "\nIf running in CI, ensure you checkout with fetch-depth: 0."
-            raise ValueError(msg)
-        raise RuntimeError(f"git diff failed: {stderr}")
-    files = [f for f in result.stdout.strip().splitlines() if f]
-    logger.debug("Changed files (%d): %s", len(files), files)
-    return files
+        logger.debug("git merge-base %s HEAD failed: %s", base_ref, result.stderr)
+        return None
+    return result.stdout.strip() or None
 
 
 def read_lock_at_ref(ref: str, path: str, repo_root: Path | None = None) -> str | None:
@@ -106,11 +165,12 @@ def read_lock_at_ref(ref: str, path: str, repo_root: Path | None = None) -> str 
     object doesn't exist at that ref (e.g. a newly added lock file) or the ref
     can't be resolved — callers treat None as "can't diff, fall back".
     """
+    _validate_ref(ref)
     try:
         result = subprocess.run(
             ["git", "show", f"{ref}:{path}"],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             cwd=repo_root,
             timeout=30,
         )
@@ -150,36 +210,6 @@ def filter_excluded_extensions(files: list[str], excluded: set[str]) -> list[str
     return [f for f in files if os.path.splitext(f)[1].lower() not in excluded]
 
 
-def relativize_to_workspace(
-    changed_files: list[str],
-    git_root: Path,
-    workspace_root: Path,
-) -> list[str]:
-    """Convert git-root-relative paths to workspace-root-relative paths.
-
-    Files outside the workspace are dropped.
-    """
-    workspace_root = workspace_root.resolve()
-    git_root = git_root.resolve()
-
-    if workspace_root == git_root:
-        return changed_files
-
-    try:
-        prefix = str(workspace_root.relative_to(git_root))
-    except ValueError:
-        return []
-
-    prefix_with_slash = prefix + "/"
-    result = []
-    for f in changed_files:
-        if f.startswith(prefix_with_slash):
-            result.append(f[len(prefix_with_slash) :])
-        elif f == prefix:
-            result.append(".")
-    return result
-
-
 def route_files_to_workspaces(
     changed_files: list[str],
     git_root: Path,
@@ -204,7 +234,8 @@ def route_files_to_workspaces(
             rels.append("")
             continue
         try:
-            rels.append(str(ws_root.relative_to(git_root)))
+            # as_posix: git paths use "/" on every OS, Windows included.
+            rels.append(ws_root.relative_to(git_root).as_posix())
         except ValueError:
             rels.append("\x00")  # sentinel — never matches
 
@@ -245,6 +276,41 @@ def route_files_to_workspaces(
     return per_workspace, leftover
 
 
+def sort_packages_for_matching(
+    packages: dict[str, WorkspacePackage] | list[WorkspacePackage],
+) -> list[WorkspacePackage]:
+    """Order packages for longest-prefix matching (deepest source path first)."""
+    values = packages.values() if isinstance(packages, dict) else packages
+    return sorted(values, key=lambda p: len(p.source_path), reverse=True)
+
+
+def match_file_to_package(
+    filepath: str, sorted_packages: list[WorkspacePackage]
+) -> str | None:
+    """Return the package whose source directory contains ``filepath``.
+
+    ``sorted_packages`` must come from :func:`sort_packages_for_matching`, so
+    the longest source path wins (``packages/api-extra/x`` maps to
+    ``api-extra``, not ``api``). A package rooted at ``.`` never matches,
+    since it would otherwise claim every file.
+    """
+    for pkg in sorted_packages:
+        if pkg.source_path == ".":
+            continue
+        # An exact match is the directory itself: git reports a submodule
+        # (or a symlinked directory) as one path, not the files inside it.
+        if filepath == pkg.source_path or filepath.startswith(pkg.source_path + "/"):
+            return pkg.name
+    return None
+
+
+def _matches_dir_trigger(filepath: str, trigger: str) -> bool:
+    """True if ``filepath`` is inside the directory trigger (``docs/``, ``conf*/``)."""
+    if any(c in trigger for c in "*?["):
+        return fnmatch.fnmatchcase(filepath, trigger + "*")
+    return filepath.startswith(trigger)
+
+
 def map_files_to_packages(
     changed_files: list[str],
     packages: dict[str, WorkspacePackage],
@@ -271,12 +337,7 @@ def map_files_to_packages(
     test_all = False
     directly_changed: set[str] = set()
 
-    # Sort packages by source_path length descending for longest-prefix match
-    sorted_packages = sorted(
-        packages.values(),
-        key=lambda p: len(p.source_path),
-        reverse=True,
-    )
+    sorted_packages = sort_packages_for_matching(packages)
 
     glob_triggers = {t for t in root_triggers if any(c in t for c in "*?[")}
     exact_triggers = root_triggers - glob_triggers
@@ -287,21 +348,19 @@ def map_files_to_packages(
             test_all = True
             continue
 
-        if glob_triggers and any(fnmatch.fnmatch(filepath, t) for t in glob_triggers):
+        # fnmatchcase: plain fnmatch folds case (and slashes) on Windows only.
+        if glob_triggers and any(
+            fnmatch.fnmatchcase(filepath, t) for t in glob_triggers
+        ):
             test_all = True
             continue
 
-        if any(filepath.startswith(trigger) for trigger in dir_triggers):
+        if any(_matches_dir_trigger(filepath, t) for t in dir_triggers):
             test_all = True
             continue
 
-        # Try to match to a package
-        for pkg in sorted_packages:
-            # Skip virtual root packages to avoid matching everything
-            if pkg.source_path == ".":
-                continue
-            if filepath.startswith(pkg.source_path + "/"):
-                directly_changed.add(pkg.name)
-                break
+        matched = match_file_to_package(filepath, sorted_packages)
+        if matched is not None:
+            directly_changed.add(matched)
 
     return directly_changed, test_all

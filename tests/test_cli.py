@@ -216,7 +216,7 @@ class TestRun:
             (),
             {
                 "returncode": 0,
-                "stdout": "packages/api/main.py\n",
+                "stdout": "packages/api/main.py\x00",
                 "stderr": "",
             },
         )()
@@ -248,7 +248,7 @@ class TestRun:
             (),
             {
                 "returncode": 0,
-                "stdout": "packages/shared/lib.py\n",
+                "stdout": "packages/shared/lib.py\x00",
                 "stderr": "",
             },
         )()
@@ -281,7 +281,7 @@ class TestRun:
             (),
             {
                 "returncode": 0,
-                "stdout": "pyproject.toml\n",
+                "stdout": "pyproject.toml\x00",
                 "stderr": "",
             },
         )()
@@ -313,7 +313,7 @@ class TestRun:
             (),
             {
                 "returncode": 0,
-                "stdout": "packages/api/main.py\n",
+                "stdout": "packages/api/main.py\x00",
                 "stderr": "",
             },
         )()
@@ -345,7 +345,7 @@ class TestRun:
             (),
             {
                 "returncode": 0,
-                "stdout": "packages/shared/lib.py\n",
+                "stdout": "packages/shared/lib.py\x00",
                 "stderr": "",
             },
         )()
@@ -381,7 +381,7 @@ class TestRun:
             (),
             {
                 "returncode": 0,
-                "stdout": ".github/notes.md\n",
+                "stdout": ".github/notes.md\x00",
                 "stderr": "",
             },
         )()
@@ -410,7 +410,7 @@ class TestRun:
             (),
             {
                 "returncode": 0,
-                "stdout": "packages/api/README.md\n",
+                "stdout": "packages/api/README.md\x00",
                 "stderr": "",
             },
         )()
@@ -439,7 +439,7 @@ class TestRun:
             (),
             {
                 "returncode": 0,
-                "stdout": "packages/api/README.md\npackages/api/main.py\n",
+                "stdout": "packages/api/README.md\x00packages/api/main.py\x00",
                 "stderr": "",
             },
         )()
@@ -461,7 +461,8 @@ class TestRun:
         result = run(args)
         assert result["test_all"] is True
         assert set(result["affected"]) == {"api", "shared", "worker"}
-        assert result["directly_changed"] == []
+        # Like a root trigger, --test-all marks every package as direct.
+        assert result["directly_changed"] == ["api", "shared", "worker"]
         assert result["changed_files"] == []
 
     def test_test_all_with_exclude(self, tmp_path):
@@ -502,7 +503,7 @@ class TestRun:
             (),
             {
                 "returncode": 0,
-                "stdout": "packages/api/main.py\n",
+                "stdout": "packages/api/main.py\x00",
                 "stderr": "",
             },
         )()
@@ -533,7 +534,7 @@ class TestRun:
             (),
             {
                 "returncode": 0,
-                "stdout": "packages/api/main.py\n",
+                "stdout": "packages/api/main.py\x00",
                 "stderr": "",
             },
         )()
@@ -626,10 +627,11 @@ class TestLockScopeRun:
             _result(stdout=str(tmp_path) + "\n"),  # get_git_root
             _sha_result("aaa"),
             _sha_result("bbb"),
-            _result(stdout=diff_out),  # git diff --name-only
+            _result(stdout=diff_out.replace("\n", "\0")),  # git diff -z
         ]
         if base_lock is not None:
-            seq.append(_result(stdout=base_lock))  # git show base:uv.lock
+            seq.append(_result(stdout="ccc\n"))  # git merge-base base HEAD
+            seq.append(_result(stdout=base_lock))  # git show <merge-base>:uv.lock
         mock_run.side_effect = seq
 
     @patch("difftrace.diff.subprocess.run")
@@ -641,6 +643,10 @@ class TestLockScopeRun:
         assert result["test_all"] is False
         assert set(result["affected"]) == {"api"}
         assert result["directly_changed"] == []
+        # The base lock is read at the merge base, matching the base...HEAD diff.
+        calls = [c.args[0] for c in mock_run.call_args_list]
+        assert ["git", "merge-base", "origin/main", "HEAD"] in calls
+        assert calls[-1] == ["git", "show", "ccc:uv.lock"]
 
     @patch("difftrace.diff.subprocess.run")
     def test_shared_dependency_bump_fans_to_dependents(self, mock_run, tmp_path):
@@ -699,7 +705,8 @@ class TestLockScopeRun:
             _result(stdout=str(tmp_path) + "\n"),
             _sha_result("aaa"),
             _sha_result("bbb"),
-            _result(stdout="uv.lock\n"),
+            _result(stdout="uv.lock\x00"),
+            _result(stdout="ccc\n"),  # git merge-base
             _result(returncode=128, stderr="does not exist"),
         ]
         result = run(self._args(tmp_path, LOCKSCOPE_BASE))
@@ -762,23 +769,35 @@ class TestMain:
         assert out.strip().splitlines() == ["api", "shared"]
 
     @patch("difftrace.cli.run")
-    def test_paths_output(self, mock_run, capsys):
-        from difftrace.graph import WorkspacePackage
+    @pytest.mark.parametrize(
+        ("label", "expected"),
+        [("", "packages/api"), ("python", "python/packages/api")],
+        ids=["workspace-at-repo-root", "workspace-in-subdir"],
+    )
+    def test_paths_output(self, mock_run, capsys, label, expected):
+        """Single-lock --paths is repo-root-relative, like multi-lock."""
+        from pathlib import Path
 
+        from difftrace.graph import DependencyGraph, Workspace, WorkspacePackage
+
+        graph = DependencyGraph()
+        graph.packages["api"] = WorkspacePackage(name="api", source_path="packages/api")
+        ws = Workspace(lock_path=Path("uv.lock"), workspace_root=Path("."), graph=graph)
         mock_run.return_value = {
             "directly_changed": ["api"],
             "affected": ["api"],
             "test_all": False,
-            "packages": {
-                "api": WorkspacePackage(name="api", source_path="packages/api"),
-            },
+            "packages": graph.packages,
             "changed_files": [],
             "file_mapping": {},
+            "_workspaces": [ws],
+            "_ws_labels": [label],
+            "_is_multi": False,
         }
         with patch("sys.argv", ["difftrace", "--paths"]):
             main()
         out = capsys.readouterr().out
-        assert out.strip() == "packages/api"
+        assert out.strip() == expected
 
     @patch("difftrace.cli.run")
     def test_human_output(self, mock_run, capsys):
@@ -836,7 +855,7 @@ class TestExcludeCli:
             (),
             {
                 "returncode": 0,
-                "stdout": "packages/shared/lib.py\n",
+                "stdout": "packages/shared/lib.py\x00",
                 "stderr": "",
             },
         )()
@@ -878,7 +897,7 @@ class TestExcludeCli:
             (),
             {
                 "returncode": 0,
-                "stdout": "packages/shared/lib.py\n",
+                "stdout": "packages/shared/lib.py\x00",
                 "stderr": "",
             },
         )()
@@ -925,7 +944,7 @@ class TestExcludeCli:
             (),
             {
                 "returncode": 0,
-                "stdout": "packages/api/main.py\n",
+                "stdout": "packages/api/main.py\x00",
                 "stderr": "",
             },
         )()
@@ -972,7 +991,7 @@ class TestSingleLockNestedTrigger:
             (),
             {
                 "returncode": 0,
-                "stdout": "nested/pyproject.toml\n",
+                "stdout": "nested/pyproject.toml\x00",
                 "stderr": "",
             },
         )()
@@ -1004,7 +1023,8 @@ class TestMultiLockRun:
         return type(
             "R",
             (),
-            {"returncode": 0, "stdout": files, "stderr": ""},
+            # git diff -z output: NUL-separated paths.
+            {"returncode": 0, "stdout": files.replace("\n", "\0"), "stderr": ""},
         )()
 
     @patch("difftrace.diff.subprocess.run")
@@ -1642,9 +1662,9 @@ class TestMultiLockMain:
                 {
                     "returncode": 0,
                     "stdout": (
-                        "python/packages/api/main.py\n"
-                        "python2/packages/worker/lib.py\n"
-                        "README.md\n"
+                        "python/packages/api/main.py\x00"
+                        "python2/packages/worker/lib.py\x00"
+                        "README.md\x00"
                     ),
                     "stderr": "",
                 },

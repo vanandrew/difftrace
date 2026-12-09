@@ -1,277 +1,150 @@
-"""Tests for the action.yml shell logic.
+"""Tests for the GitHub Action's output derivation.
 
-Validates the bash/Python one-liners that parse `difftrace --json` output
-and produce the GitHub Action outputs (affected, matrix, has_affected, test_all).
+``action.yml`` pipes ``difftrace --json`` into ``src/difftrace/_action.py``;
+these tests exercise that same module, both imported and run as the script
+the action invokes.
 """
 
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
-# The Python scripts from action.yml, extracted for testing.
-# These mirror the exact logic in the "Run difftrace" composite step.
-EXTRACT_AFFECTED = """
-import sys, json
-data = json.load(sys.stdin)
-aff = data['affected']
-if aff and isinstance(aff[0], dict):
-    print(json.dumps([(e['workspace'] + '/' + e['name']) if e['workspace'] else e['name'] for e in aff]))
-else:
-    print(json.dumps(aff))
-"""
-EXTRACT_TEST_ALL = (
-    "import sys, json; print(str(json.load(sys.stdin)['test_all']).lower())"
-)
-EXTRACT_MATRIX = """
-import sys, json
-data = json.load(sys.stdin)
-aff = data['affected']
-if aff and isinstance(aff[0], dict):
-    print(json.dumps({'include': [{'package': e['name'], 'workspace': e['workspace']} for e in aff]}))
-else:
-    print(json.dumps({'package': aff}))
-"""
+from difftrace import _action
+from difftrace._action import action_outputs
+
+ACTION_YML = Path(__file__).parent.parent / "action.yml"
 
 
-def _run_python_oneliner(code: str, stdin_data: str) -> str:
-    """Run a Python one-liner with the given stdin, return stripped stdout."""
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        input=stdin_data,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    return result.stdout.strip()
+def _single(affected: list[str], *, test_all: bool = False) -> dict:
+    return {"directly_changed": [], "affected": affected, "test_all": test_all}
 
 
-class TestActionOutputParsing:
-    """Test the Python one-liners that parse difftrace JSON in action.yml."""
-
-    def test_affected_with_packages(self):
-        result_json = json.dumps(
-            {
-                "directly_changed": ["api"],
-                "affected": ["api", "shared"],
-                "test_all": False,
-            }
-        )
-        affected = _run_python_oneliner(EXTRACT_AFFECTED, result_json)
-        assert json.loads(affected) == ["api", "shared"]
-
-    def test_affected_empty(self):
-        result_json = json.dumps(
-            {"directly_changed": [], "affected": [], "test_all": False}
-        )
-        affected = _run_python_oneliner(EXTRACT_AFFECTED, result_json)
-        assert json.loads(affected) == []
-
-    def test_test_all_true(self):
-        result_json = json.dumps(
-            {
-                "directly_changed": [],
-                "affected": ["api", "shared", "worker"],
-                "test_all": True,
-            }
-        )
-        test_all = _run_python_oneliner(EXTRACT_TEST_ALL, result_json)
-        assert test_all == "true"
-
-    def test_test_all_false(self):
-        result_json = json.dumps(
-            {"directly_changed": [], "affected": [], "test_all": False}
-        )
-        test_all = _run_python_oneliner(EXTRACT_TEST_ALL, result_json)
-        assert test_all == "false"
-
-    def test_matrix_with_packages(self):
-        result_json = json.dumps(
-            {
-                "directly_changed": ["api"],
-                "affected": ["api", "worker"],
-                "test_all": False,
-            }
-        )
-        matrix = _run_python_oneliner(EXTRACT_MATRIX, result_json)
-        assert json.loads(matrix) == {"package": ["api", "worker"]}
-
-    def test_matrix_empty(self):
-        result_json = json.dumps(
-            {"directly_changed": [], "affected": [], "test_all": False}
-        )
-        matrix = _run_python_oneliner(EXTRACT_MATRIX, result_json)
-        assert json.loads(matrix) == {"package": []}
+def _multi(affected: list[dict], *, test_all: bool = False) -> dict:
+    return {
+        "directly_changed": [],
+        "affected": affected,
+        "test_all": test_all,
+        "workspaces": ["python", "python2"],
+    }
 
 
-class TestActionHasAffectedLogic:
-    """Test the bash has_affected logic, replicated in Python."""
-
-    @pytest.mark.parametrize(
-        ("affected", "expected"),
-        [
-            (["api", "shared"], "true"),
-            (["api"], "true"),
-            ([], "false"),
-        ],
-    )
-    def test_has_affected(self, affected: list[str], expected: str):
-        # Mirror the bash logic: if [ "$affected" = "[]" ]; then "false" else "true"
-        affected_json = json.dumps(affected)
-        has_affected = "false" if affected_json == "[]" else "true"
-        assert has_affected == expected
-
-
-class TestActionFullFlow:
-    """Test the complete action output derivation from a difftrace JSON result."""
-
-    def _derive_action_outputs(self, difftrace_json: str) -> dict[str, str]:
-        """Simulate the full action.yml step 3 logic."""
-        affected = _run_python_oneliner(EXTRACT_AFFECTED, difftrace_json)
-        test_all = _run_python_oneliner(EXTRACT_TEST_ALL, difftrace_json)
-        matrix = _run_python_oneliner(EXTRACT_MATRIX, difftrace_json)
-        has_affected = "false" if affected == "[]" else "true"
-        return {
-            "affected": affected,
-            "test_all": test_all,
-            "matrix": matrix,
-            "has_affected": has_affected,
-        }
-
+class TestSingleLock:
     def test_typical_change(self):
-        result = json.dumps(
-            {
-                "directly_changed": ["shared"],
-                "affected": ["api", "shared", "worker"],
-                "test_all": False,
-            }
-        )
-        outputs = self._derive_action_outputs(result)
-        assert json.loads(outputs["affected"]) == ["api", "shared", "worker"]
-        assert json.loads(outputs["matrix"]) == {"package": ["api", "shared", "worker"]}
-        assert outputs["has_affected"] == "true"
-        assert outputs["test_all"] == "false"
+        out = action_outputs(_single(["api", "shared", "worker"]))
+        assert json.loads(out["affected"]) == ["api", "shared", "worker"]
+        assert json.loads(out["matrix"]) == {"package": ["api", "shared", "worker"]}
+        assert out["has_affected"] == "true"
+        assert out["test_all"] == "false"
+        assert out["count"] == "3"
 
     def test_no_changes(self):
-        result = json.dumps(
-            {
-                "directly_changed": [],
-                "affected": [],
-                "test_all": False,
-            }
-        )
-        outputs = self._derive_action_outputs(result)
-        assert json.loads(outputs["affected"]) == []
-        assert json.loads(outputs["matrix"]) == {"package": []}
-        assert outputs["has_affected"] == "false"
-        assert outputs["test_all"] == "false"
+        out = action_outputs(_single([]))
+        assert json.loads(out["affected"]) == []
+        assert json.loads(out["matrix"]) == {"package": []}
+        assert out["has_affected"] == "false"
+        assert out["test_all"] == "false"
+        assert out["count"] == "0"
 
     def test_root_trigger(self):
-        result = json.dumps(
-            {
-                "directly_changed": [],
-                "affected": ["api", "shared", "worker"],
-                "test_all": True,
-            }
-        )
-        outputs = self._derive_action_outputs(result)
-        assert json.loads(outputs["affected"]) == ["api", "shared", "worker"]
-        assert outputs["has_affected"] == "true"
-        assert outputs["test_all"] == "true"
-
-    def test_matrix_usable_by_github(self):
-        """Ensure matrix output is valid for `strategy.matrix: ${{ fromJson(...) }}`."""
-        result = json.dumps(
-            {
-                "directly_changed": ["api"],
-                "affected": ["api"],
-                "test_all": False,
-            }
-        )
-        outputs = self._derive_action_outputs(result)
-        matrix = json.loads(outputs["matrix"])
-        # GitHub Actions expects {"package": [...]} shape
-        assert "package" in matrix
-        assert isinstance(matrix["package"], list)
+        out = action_outputs(_single(["api", "shared"], test_all=True))
+        assert out["has_affected"] == "true"
+        assert out["test_all"] == "true"
 
 
-class TestActionMultiLockOutput:
-    """Multi-lock output: qualified affected entries and include-form matrix."""
-
-    def _derive(self, difftrace_json: str) -> dict[str, str]:
-        affected = _run_python_oneliner(EXTRACT_AFFECTED, difftrace_json)
-        matrix = _run_python_oneliner(EXTRACT_MATRIX, difftrace_json)
-        test_all = _run_python_oneliner(EXTRACT_TEST_ALL, difftrace_json)
-        return {"affected": affected, "matrix": matrix, "test_all": test_all}
-
+class TestMultiLock:
     def test_affected_qualified(self):
-        result_json = json.dumps(
-            {
-                "directly_changed": [{"name": "api", "workspace": "python"}],
-                "affected": [
+        out = action_outputs(
+            _multi(
+                [
                     {"name": "api", "workspace": "python"},
                     {"name": "worker", "workspace": "python2"},
-                ],
-                "test_all": False,
-                "workspaces": ["python", "python2"],
-            }
+                ]
+            )
         )
-        outputs = self._derive(result_json)
-        assert json.loads(outputs["affected"]) == ["python/api", "python2/worker"]
+        assert json.loads(out["affected"]) == ["python/api", "python2/worker"]
+
+    def test_root_workspace_entries_unqualified(self):
+        out = action_outputs(_multi([{"name": "api", "workspace": ""}]))
+        assert json.loads(out["affected"]) == ["api"]
 
     def test_matrix_include_form(self):
-        result_json = json.dumps(
-            {
-                "directly_changed": [],
-                "affected": [
+        out = action_outputs(
+            _multi(
+                [
                     {"name": "api", "workspace": "python"},
                     {"name": "api", "workspace": "python2"},
-                ],
-                "test_all": False,
-                "workspaces": ["python", "python2"],
-            }
+                ]
+            )
         )
-        outputs = self._derive(result_json)
-        matrix = json.loads(outputs["matrix"])
-        assert matrix == {
+        assert json.loads(out["matrix"]) == {
             "include": [
                 {"package": "api", "workspace": "python"},
                 {"package": "api", "workspace": "python2"},
             ]
         }
 
-    def test_empty_multi_lock_keeps_flat_shape(self):
-        """Empty affected defaults to flat shape (no dicts to detect)."""
-        result_json = json.dumps(
-            {
-                "directly_changed": [],
-                "affected": [],
-                "test_all": False,
-                "workspaces": ["python", "python2"],
-            }
-        )
-        outputs = self._derive(result_json)
-        assert json.loads(outputs["matrix"]) == {"package": []}
-        assert json.loads(outputs["affected"]) == []
+    def test_empty_keeps_flat_shape_and_has_affected_false(self):
+        """GitHub rejects `matrix.include: []`; has_affected=false gates it."""
+        out = action_outputs(_multi([]))
+        assert json.loads(out["matrix"]) == {"package": []}
+        assert out["has_affected"] == "false"
 
-    def test_has_affected_false_short_circuits_empty_include(self):
-        """Consumers must gate matrix jobs on has_affected.
 
-        GitHub Actions rejects `strategy.matrix.include: []` at runtime. The
-        action's has_affected=false short-circuit is what prevents the empty
-        matrix from ever reaching a downstream job — verify it kicks in for a
-        multi-lock result where everything was excluded.
-        """
-        result_json = json.dumps(
-            {
-                "directly_changed": [],
-                "affected": [],
-                "test_all": False,
-                "workspaces": ["python", "python2"],
-            }
+class TestScript:
+    def test_runs_as_script(self):
+        """The action runs the file directly, not via the installed package."""
+        proc = subprocess.run(
+            [sys.executable, _action.__file__],
+            input=json.dumps(_single(["api"], test_all=True)),
+            capture_output=True,
+            text=True,
+            check=True,
         )
-        outputs = self._derive(result_json)
-        # Mirror the bash logic: if [ "$affected" = "[]" ]; then "false"
-        has_affected = "false" if outputs["affected"] == "[]" else "true"
-        assert has_affected == "false"
+        lines = dict(line.split("=", 1) for line in proc.stdout.splitlines())
+        assert lines == {
+            "affected": '["api"]',
+            "matrix": '{"package": ["api"]}',
+            "has_affected": "true",
+            "test_all": "true",
+            "count": "1",
+        }
+
+    def test_action_yml_invokes_this_module(self):
+        assert "src/difftrace/_action.py" in ACTION_YML.read_text()
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["${{ inputs.", "${{ steps.resolve-base.outputs.base }}"],
+)
+def test_action_run_blocks_take_inputs_from_env(value):
+    """Expressions in `run:` are pasted into the script before bash parses it.
+
+    Every input and step output must reach the scripts through `env:` instead,
+    so a value can never be executed as shell code.
+    """
+    text = ACTION_YML.read_text()
+    run_blocks = text.split("run: |")[1:]
+    for block in run_blocks:
+        body = block.split("\n    - ")[0]
+        assert value not in body
+
+
+def test_action_installs_difftrace_with_a_supported_python():
+    """A job-wide UV_PYTHON below 3.11 must not break the install."""
+    assert "uv tool install --python '>=3.11'" in ACTION_YML.read_text()
+
+
+def test_script_entry_point_in_process(monkeypatch, capsys):
+    """Run the file as __main__ in-process, as the action does in a subprocess."""
+    import io
+    import runpy
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(_single(["api", "core"]))))
+    runpy.run_path(_action.__file__, run_name="__main__")
+    lines = capsys.readouterr().out.splitlines()
+    assert "has_affected=true" in lines
+    assert "count=2" in lines

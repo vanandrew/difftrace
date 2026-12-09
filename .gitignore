@@ -1,4 +1,4 @@
-.DS_store
+.DS_Store
 
 # Python-generated files
 __pycache__/
@@ -11,6 +11,8 @@ src/difftrace/_version.py
 .pytest_cache/
 .ruff_cache/
 .coverage
+coverage.xml
+junit.xml
 .mypy_cache/
 
 # Virtual environments

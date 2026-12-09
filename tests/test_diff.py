@@ -9,10 +9,10 @@ from difftrace.diff import (
     filter_excluded_extensions,
     get_changed_files,
     get_git_root,
+    get_merge_base,
     map_files_to_packages,
     normalize_extensions,
     read_lock_at_ref,
-    relativize_to_workspace,
     route_files_to_workspaces,
 )
 from difftrace.graph import DependencyGraph, Workspace, WorkspacePackage
@@ -46,7 +46,7 @@ class TestGetChangedFiles:
     def test_returns_file_list(self, mock_run):
         mock_run.return_value.returncode = 0
         mock_run.return_value.stdout = (
-            "packages/api/src/main.py\npackages/shared/lib.py\n"
+            "packages/api/src/main.py\x00packages/shared/lib.py\x00"
         )
         result = get_changed_files("origin/main")
         assert result == ["packages/api/src/main.py", "packages/shared/lib.py"]
@@ -71,6 +71,41 @@ class TestGetChangedFiles:
         mock_run.return_value.stderr = "fatal: unknown revision 'origin/main'"
         with pytest.raises(ValueError, match="fetch-depth: 0"):
             get_changed_files("origin/main")
+
+    @patch("difftrace.diff.subprocess.run")
+    def test_unreachable_sha_is_unresolvable(self, mock_run):
+        mock_run.return_value.returncode = 128
+        mock_run.return_value.stdout = ""
+        mock_run.return_value.stderr = (
+            "fatal: Invalid symmetric difference expression abc...HEAD"
+        )
+        with pytest.raises(ValueError, match="Could not resolve ref"):
+            get_changed_files("abc")
+
+    @patch("difftrace.diff.subprocess.run")
+    def test_other_git_failure_is_runtime_error(self, mock_run):
+        mock_run.return_value.returncode = 128
+        mock_run.return_value.stdout = ""
+        mock_run.return_value.stderr = "fatal: something else broke"
+        with pytest.raises(RuntimeError, match="git diff failed: fatal: something"):
+            get_changed_files("origin/main")
+
+    @patch("difftrace.diff.subprocess.run")
+    def test_no_merge_base_hint(self, mock_run):
+        mock_run.return_value.returncode = 128
+        mock_run.return_value.stdout = ""
+        mock_run.return_value.stderr = "fatal: origin/main...HEAD: no merge base"
+        with pytest.raises(ValueError, match="no common ancestor"):
+            get_changed_files("origin/main")
+
+    @patch("difftrace.diff.subprocess.run")
+    def test_uses_no_renames_and_nul_separators(self, mock_run):
+        mock_run.return_value.returncode = 0
+        mock_run.return_value.stdout = "a b/c.py\x00caf\u00e9.py\x00"
+        assert get_changed_files("origin/main") == ["a b/c.py", "caf\u00e9.py"]
+        diff_args = mock_run.call_args[0][0]
+        assert "--no-renames" in diff_args
+        assert "-z" in diff_args
 
     @patch("difftrace.diff.subprocess.run")
     def test_changed_files_timeout(self, mock_run):
@@ -105,7 +140,7 @@ class TestGetChangedFiles:
         """When base and HEAD resolve to different SHAs, no warning is logged."""
         mock_resolve.side_effect = ["aaa111", "bbb222"]
         mock_run.return_value.returncode = 0
-        mock_run.return_value.stdout = "packages/api/main.py\n"
+        mock_run.return_value.stdout = "packages/api/main.py\x00"
         with caplog.at_level(logging.WARNING, logger="difftrace.diff"):
             result = get_changed_files("origin/main")
         assert result == ["packages/api/main.py"]
@@ -155,33 +190,41 @@ class TestReadLockAtRef:
             read_lock_at_ref("origin/main", "uv.lock")
 
 
-class TestRelativizeToWorkspace:
-    def test_same_root(self, tmp_path):
-        files = ["packages/api/main.py", "uv.lock"]
-        result = relativize_to_workspace(files, tmp_path, tmp_path)
-        assert result == files
+class TestGetMergeBase:
+    @patch("difftrace.diff.subprocess.run")
+    def test_returns_sha(self, mock_run):
+        mock_run.return_value.returncode = 0
+        mock_run.return_value.stdout = "abc123\n"
+        assert get_merge_base("origin/main") == "abc123"
+        assert mock_run.call_args[0][0] == ["git", "merge-base", "origin/main", "HEAD"]
 
-    def test_nested_workspace(self, tmp_path):
-        git_root = tmp_path
-        workspace_root = tmp_path / "python"
-        workspace_root.mkdir()
+    @patch("difftrace.diff.subprocess.run")
+    def test_no_merge_base_returns_none(self, mock_run):
+        mock_run.return_value.returncode = 1
+        mock_run.return_value.stdout = ""
+        mock_run.return_value.stderr = ""
+        assert get_merge_base("origin/main") is None
 
-        files = [
-            "python/packages/api/main.py",
-            "python/uv.lock",
-            "other/file.txt",
-        ]
-        result = relativize_to_workspace(files, git_root, workspace_root)
-        assert result == ["packages/api/main.py", "uv.lock"]
+    @patch("difftrace.diff.subprocess.run")
+    def test_timeout_raises(self, mock_run):
+        mock_run.side_effect = subprocess.TimeoutExpired(cmd="git", timeout=30)
+        with pytest.raises(RuntimeError, match="timed out after 30 seconds"):
+            get_merge_base("origin/main")
 
-    def test_outside_workspace_dropped(self, tmp_path):
-        git_root = tmp_path
-        workspace_root = tmp_path / "python"
-        workspace_root.mkdir()
 
-        files = ["README.md", "other/file.txt"]
-        result = relativize_to_workspace(files, git_root, workspace_root)
-        assert result == []
+class TestRefValidation:
+    @pytest.mark.parametrize(
+        "call",
+        [
+            lambda: get_changed_files("--output=x"),
+            lambda: get_merge_base("-x"),
+            lambda: read_lock_at_ref("--output=x", "uv.lock"),
+        ],
+        ids=["diff", "merge-base", "show"],
+    )
+    def test_leading_dash_rejected(self, call):
+        with pytest.raises(ValueError, match="must not start with '-'"):
+            call()
 
 
 class TestMapFilesToPackages:
@@ -332,6 +375,33 @@ class TestMapFilesToPackages:
         )
         assert changed == {"api"}
         assert test_all is False
+
+
+class TestDirectoryMatching:
+    def test_directory_path_itself_matches_package(self):
+        """A submodule bump is reported as the directory, with no slash."""
+        pkgs = {"ext": WorkspacePackage(name="ext", source_path="packages/ext")}
+        assert map_files_to_packages(["packages/ext"], pkgs)[0] == {"ext"}
+        assert map_files_to_packages(["packages/extra"], pkgs)[0] == set()
+
+    def test_glob_directory_trigger(self):
+        _, test_all = map_files_to_packages(
+            ["config/x.yml"], {}, root_triggers=set(), dir_triggers={"conf*/"}
+        )
+        assert test_all is True
+        _, test_all = map_files_to_packages(
+            ["src/config/x.yml"], {}, root_triggers=set(), dir_triggers={"conf*/"}
+        )
+        assert test_all is False
+
+
+class TestGlobTriggerCase:
+    def test_glob_trigger_is_case_sensitive(self):
+        """Globs match case-sensitively on every OS, like exact triggers do."""
+        _, test_all = map_files_to_packages(["SETUP.CFG"], {}, root_triggers={"*.cfg"})
+        assert test_all is False
+        _, test_all = map_files_to_packages(["setup.cfg"], {}, root_triggers={"*.cfg"})
+        assert test_all is True
 
 
 class TestRouteFilesToWorkspaces:

@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: test-action-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test-action:
     runs-on: ubuntu-latest
@@ -43,7 +50,7 @@ jobs:
             expect_test_all: "false"
     name: test-action (${{ matrix.name }})
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -146,7 +153,7 @@ jobs:
             expect_count: "2"
     name: test-action (${{ matrix.name }})
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -213,7 +220,7 @@ jobs:
           # Check count
           actual=$(echo "$MATRIX" | python3 -c "import sys, json; print(len(json.load(sys.stdin)['include']))")
           if [ "$actual" != "${{ matrix.expect_count }}" ]; then
-            echo "FAIL: expected $actual entries, got ${{ matrix.expect_count }}"
+            echo "FAIL: expected ${{ matrix.expect_count }} entries, got $actual"
             exit 1
           fi
 
@@ -232,7 +239,7 @@ jobs:
       matrix: ${{ steps.diff.outputs.matrix }}
       has_affected: ${{ steps.diff.outputs.has_affected }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -350,6 +357,32 @@ jobs:
             root_triggers: "Dockerfile"
             expect_test_all: "true"
             expect_contains: "core api frontend"
+          # root-triggers: a glob must reach difftrace unexpanded. The decoy
+          # file at the repo root would turn an unquoted '*.cfg' into the
+          # literal 'decoy.cfg', which never matches the changed file.
+          - name: root-triggers-glob
+            lock_file: tests/fixtures/workspace/uv.lock
+            touches: tests/fixtures/workspace/packages/core/setup.cfg
+            decoy: decoy.cfg
+            root_triggers: "*.cfg"
+            expect_test_all: "true"
+            expect_contains: "core api frontend"
+          # A repo-root .github/ change with a workspace in a subdirectory:
+          # test_all must still report every package under direct-only.
+          - name: github-dir-direct-only
+            lock_file: tests/fixtures/workspace/uv.lock
+            touches: .github/difftrace-test-touch.yml
+            direct_only: "true"
+            expect_test_all: "true"
+            expect_contains: "core api frontend"
+          # lock-scope: a lock edit that changes no package (a comment) affects
+          # nothing instead of firing test_all.
+          - name: lock-scope-noop
+            lock_file: tests/fixtures/workspace/uv.lock
+            touches: tests/fixtures/workspace/uv.lock
+            lock_scope: "true"
+            expect_test_all: "false"
+            expect_not_contains: "core api frontend"
           # lock-file: comma-separated multi (the newline form is already
           # covered by test-action-multi; this exercises the other branch of
           # the `tr ',\n' '\n\n'` normalizer)
@@ -362,7 +395,7 @@ jobs:
             expect_is_multi: "true"
     name: test-action (${{ matrix.name }})
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -377,6 +410,10 @@ jobs:
           git add -A
           git commit -m "test: change for ${{ matrix.name }}"
 
+      - name: Create untracked decoy file
+        if: matrix.decoy
+        run: touch "${{ matrix.decoy }}"
+
       - uses: ./
         id: diff
         with:
@@ -388,6 +425,7 @@ jobs:
           no-optional: ${{ matrix.no_optional || 'false' }}
           direct-only: ${{ matrix.direct_only || 'false' }}
           root-triggers: ${{ matrix.root_triggers || '' }}
+          lock-scope: ${{ matrix.lock_scope || 'false' }}
           verbose: "true"
 
       - name: Validate outputs
@@ -458,7 +496,7 @@ jobs:
     runs-on: ubuntu-latest
     name: test-action (missing-lock)
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -487,7 +525,7 @@ jobs:
       matrix: ${{ steps.diff.outputs.matrix }}
       has_affected: ${{ steps.diff.outputs.has_affected }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 

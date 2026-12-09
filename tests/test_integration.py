@@ -2,7 +2,6 @@
 
 from difftrace.diff import (
     map_files_to_packages,
-    relativize_to_workspace,
     route_files_to_workspaces,
 )
 from difftrace.graph import load_workspaces, parse_lock_file
@@ -104,14 +103,13 @@ class TestFullPipeline:
 
     def test_nested_workspace(self, tmp_path):
         """Workspace nested inside a git repo — paths are relativized correctly."""
-        lock_file = tmp_path / "uv.lock"
-        lock_file.write_text(SIMPLE_LOCK)
-        graph = parse_lock_file(lock_file)
-
         git_root = tmp_path / "repo"
-        git_root.mkdir()
         workspace_root = git_root / "python"
-        workspace_root.mkdir()
+        workspace_root.mkdir(parents=True)
+        lock_file = workspace_root / "uv.lock"
+        lock_file.write_text(SIMPLE_LOCK)
+        workspaces = load_workspaces([lock_file])
+        graph = workspaces[0].graph
 
         # Files as returned by git diff (relative to git root)
         git_files = [
@@ -119,12 +117,11 @@ class TestFullPipeline:
             "python/packages/shared/lib.py",
             "docs/readme.md",
         ]
-        workspace_files = relativize_to_workspace(git_files, git_root, workspace_root)
-        assert workspace_files == ["packages/api/main.py", "packages/shared/lib.py"]
+        per_ws, root_level = route_files_to_workspaces(git_files, git_root, workspaces)
+        assert per_ws[0] == ["packages/api/main.py", "packages/shared/lib.py"]
+        assert root_level == ["docs/readme.md"]
 
-        directly_changed, _test_all = map_files_to_packages(
-            workspace_files, graph.packages
-        )
+        directly_changed, _test_all = map_files_to_packages(per_ws[0], graph.packages)
         affected = find_affected_packages(directly_changed, graph.reverse)
 
         assert directly_changed == {"api", "shared"}

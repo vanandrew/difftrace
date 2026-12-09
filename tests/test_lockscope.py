@@ -258,7 +258,8 @@ class TestScopedToMembers:
         assert verdict.fall_back is False
         # requests/urllib3 removal is reverse-walked through the base graph to api.
         assert verdict.affected_members == {"api"}
-        assert verdict.changed_packages == {"requests", "urllib3"}
+        # api's own entry changed too: its dependency list lost requests.
+        assert verdict.changed_packages == {"api", "requests", "urllib3"}
 
 
 class TestMultiVersionDependency:
@@ -313,3 +314,145 @@ class TestGraphFlags:
         assert analyze_lock_scope(base, current).affected_members == {"api"}
         # Without dev edges, mypy reaches no member → tooling → fall back.
         assert analyze_lock_scope(base, current, include_dev=False).fall_back is True
+
+
+ROOT_PROJECT_LOCK = """\
+version = 1
+requires-python = ">=3.11"
+
+[manifest]
+members = ["api", "core", "root"]
+
+[[package]]
+name = "root"
+version = "0.0.0"
+source = {{ virtual = "." }}
+dependencies = [{{ name = "core" }}]
+
+[package.dev-dependencies]
+dev = [{{ name = "pytest" }}]
+
+[[package]]
+name = "api"
+version = "0.1.0"
+source = {{ editable = "packages/api" }}
+dependencies = [{{ name = "core" }}]
+
+[[package]]
+name = "core"
+version = "0.1.0"
+source = {{ editable = "packages/core" }}
+dependencies = [{{ name = "numpy" }}]
+
+[[package]]
+name = "numpy"
+version = "{numpy}"
+source = {{ registry = "https://pypi.org/simple" }}
+
+[[package]]
+name = "pytest"
+version = "{pytest}"
+source = {{ registry = "https://pypi.org/simple" }}
+"""
+
+
+def _root_lock(numpy: str = "1.26.0", pytest_: str = "8.0.0") -> str:
+    return ROOT_PROJECT_LOCK.format(numpy=numpy, pytest=pytest_)
+
+
+class TestRootProjectTooling:
+    """A root [project] is a member, but it is never reported."""
+
+    def test_root_dev_tooling_bump_falls_back(self):
+        verdict = analyze_lock_scope(_root_lock(), _root_lock(pytest_="8.3.5"))
+        assert verdict.fall_back
+        assert verdict.changed_packages == {"pytest"}
+
+    def test_member_dependency_still_scoped_through_root(self):
+        """The root depends on core, but numpy reaches it only via core."""
+        verdict = analyze_lock_scope(_root_lock(), _root_lock(numpy="1.26.4"))
+        assert not verdict.fall_back
+        assert verdict.affected_members == {"core", "api", "root"}
+
+
+class TestThirdPassRegressions:
+    def test_virtual_root_dev_tool_also_used_by_a_member_falls_back(self):
+        """pytest is in the root's [manifest] dev group *and* a member's deps.
+
+        Without a root [project] there is no root package; the group lives in
+        [manifest.dependency-groups]. It still serves every package's CI.
+        """
+
+        def lock(pytest_version: str) -> str:
+            return _lock(
+                ["api", "testutils"],
+                [
+                    _pkg("api", source={"editable": "packages/api"}),
+                    _pkg(
+                        "testutils",
+                        source={"editable": "packages/testutils"},
+                        deps=["pytest"],
+                    ),
+                    _pkg("pytest", version=pytest_version, wheel_hash="sha256:p"),
+                ],
+                dependency_groups=DEV_GROUP,
+            )
+
+        verdict = analyze_lock_scope(lock("7.4.4"), lock("8.2.1"))
+        assert verdict.fall_back
+
+    def test_extra_requested_by_dependent_counts_under_no_optional(self):
+        """b installs a[x], and a's x extra pulls in idna."""
+
+        def lock(idna: str) -> str:
+            return f"""\
+version = 1
+
+[manifest]
+members = ["a", "b"]
+
+[[package]]
+name = "a"
+version = "0.1"
+source = {{ editable = "packages/a" }}
+
+[package.optional-dependencies]
+x = [{{ name = "idna" }}]
+
+[[package]]
+name = "b"
+version = "0.1"
+source = {{ editable = "packages/b" }}
+dependencies = [{{ name = "a", extra = ["x"] }}]
+
+[[package]]
+name = "idna"
+version = "{idna}"
+source = {{ registry = "https://pypi.org/simple" }}
+"""
+
+        verdict = analyze_lock_scope(lock("3.6"), lock("3.7"), include_optional=False)
+        assert not verdict.fall_back
+        assert verdict.affected_members == {"b"}
+
+    def test_dependency_list_change_without_version_change(self):
+        """An override can drop a dependency without bumping the package."""
+        base = _lock(
+            MEMBERS,
+            [
+                _pkg("api", source={"editable": "packages/api"}, deps=["requests"]),
+                _pkg("worker", source={"editable": "packages/worker"}),
+                _pkg("shared", source={"editable": "packages/shared"}),
+                _pkg("requests", version="2.31.0", deps=["urllib3"], wheel_hash="r"),
+                _pkg("urllib3", version="2.0.0", wheel_hash="u"),
+                _pkg("worker-dep", version="1.0", deps=["urllib3"], wheel_hash="w"),
+            ],
+        )
+        current = base.replace(
+            'name = "requests"\nversion = "2.31.0"\nsource = { registry = "https://pypi.org/simple" }\ndependencies = [\n    { name = "urllib3" },\n]',
+            'name = "requests"\nversion = "2.31.0"\nsource = { registry = "https://pypi.org/simple" }',
+        )
+        assert current != base
+        verdict = analyze_lock_scope(base, current)
+        assert verdict.changed_packages == {"requests"}
+        assert verdict.affected_members == {"api"}
