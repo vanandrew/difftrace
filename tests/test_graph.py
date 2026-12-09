@@ -639,3 +639,22 @@ class TestCopilotReviewRegressions:
         assert [w.workspace_root.name for w in workspaces] == ["python", "python2"]
         assert workspaces[0].lock_path == workspaces[1].lock_path
         assert workspaces[1].link_path == links[1].parent.resolve() / "uv.lock"
+
+    def test_cycle_among_non_local_packages_terminates(self, tmp_path):
+        """sphinx ↔ sphinxcontrib cycle (as in real locks), reached twice."""
+        lock = tmp_path / "uv.lock"
+        lock.write_text(
+            'version = 1\n\n[manifest]\nmembers = ["app"]\n\n'
+            '[[package]]\nname = "app"\nversion = "0.1"\n'
+            'source = { editable = "packages/app" }\n'
+            'dependencies = [{ name = "sphinx" }, { name = "sphinxcontrib" }]\n\n'
+            '[[package]]\nname = "sphinx"\nversion = "7.0"\n'
+            'source = { registry = "https://pypi.org/simple" }\n'
+            'dependencies = [{ name = "sphinxcontrib" }, { name = "theme" }]\n\n'
+            '[[package]]\nname = "sphinxcontrib"\nversion = "1.0"\n'
+            'source = { registry = "https://pypi.org/simple" }\n'
+            'dependencies = [{ name = "sphinx" }]\n\n'
+            '[[package]]\nname = "theme"\nversion = "0.1"\n'
+            'source = { editable = "libs/theme" }\n'
+        )
+        assert parse_lock_file(lock).forward["app"] == {"theme"}
