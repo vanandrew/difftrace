@@ -456,3 +456,19 @@ source = {{ registry = "https://pypi.org/simple" }}
         verdict = analyze_lock_scope(base, current)
         assert verdict.changed_packages == {"requests"}
         assert verdict.affected_members == {"api"}
+
+
+class TestRootEntryChange:
+    def test_root_dev_dependency_dropped_while_a_member_keeps_it(self):
+        """Only the root's fingerprint changes; pytest itself is untouched."""
+        base = _root_lock().replace(
+            'dependencies = [{ name = "numpy" }]',
+            'dependencies = [{ name = "numpy" }, { name = "pytest" }]',
+        )
+        current = base.replace(
+            '[package.dev-dependencies]\ndev = [{ name = "pytest" }]\n', ""
+        )
+        assert current != base
+        verdict = analyze_lock_scope(base, current)
+        assert verdict.changed_packages == {"root"}
+        assert verdict.fall_back

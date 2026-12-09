@@ -63,9 +63,13 @@ class DependencyGraph:
         roots = {
             n for n, p in self.packages.items() if p.is_member and n not in reportable
         }
-        return reachable_stopping_at(
-            roots | self.root_requirements, self.forward, reportable
-        ) | (self.root_requirements - reportable)
+        # A reportable member the root requires (directly, or through a
+        # third-party tool) is not a starting point: what it depends on is
+        # scoped to it, not root-only.
+        root_reqs = self.root_requirements - reportable
+        return reachable_stopping_at(roots | root_reqs, self.forward, reportable) | (
+            root_reqs
+        )
 
 
 @dataclass
@@ -73,6 +77,11 @@ class Workspace:
     lock_path: Path
     workspace_root: Path
     graph: DependencyGraph
+    # The lock path as given, in the workspace root and with its last
+    # component unresolved: when it is a symlink, this is the link itself,
+    # whose change (a retarget) git reports under this name, not the target's.
+    # None means ``workspace_root / "uv.lock"``.
+    link_path: Path | None = None
 
 
 def _extract_dep_names(deps: list[dict], nodes: set[str]) -> list[str]:
@@ -110,6 +119,29 @@ def reachable_stopping_at(
             seen.add(dep)
             queue.append(dep)
     return seen
+
+
+def _local_reach(
+    start: set[str], edges: dict[str, set[str]], nodes: set[str]
+) -> set[str]:
+    """Nodes in ``start``, or reached from it through non-node packages only.
+
+    The walk stops at each node it finds, so it yields a node's direct local
+    dependencies with any third-party packages between them collapsed.
+    """
+    found: set[str] = set()
+    seen: set[str] = set()
+    stack = list(start)
+    while stack:
+        name = stack.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        if name in nodes:
+            found.add(name)
+        else:
+            stack.extend(edges.get(name, ()))
+    return found
 
 
 def _optional_index(packages: list[dict]) -> dict[str, dict[str, list[dict]]]:
@@ -258,16 +290,22 @@ def parse_lock_file(
         entries.append((pkg_data, source_path.rstrip("/")))
     nodes = {pkg_data["name"] for pkg_data, _ in entries}
     optional_index = _optional_index(all_packages)
+    # Edges over every locked package, so a path that runs through a
+    # third-party package (app → requests → a local urllib3) is not lost when
+    # the graph is narrowed to local nodes below.
     edges: dict[str, set[str]] = defaultdict(set)
+    for pkg_data in all_packages:
+        name = pkg_data.get("name")
+        if name:
+            edges[name] |= _dependency_names(
+                pkg_data,
+                optional_index,
+                include_optional=include_optional,
+                include_dev=include_dev,
+            )
 
     for pkg_data, source_path in entries:
         name = pkg_data["name"]
-        edges[name] |= _dependency_names(
-            pkg_data,
-            optional_index,
-            include_optional=include_optional,
-            include_dev=include_dev,
-        )
         existing = graph.packages.get(name)
         if existing is not None:
             # A second lock entry for the same path dependency (marker-split
@@ -301,13 +339,16 @@ def parse_lock_file(
         graph.packages[name] = package
 
     # Forward edges come from the raw entries so that extras a dependent asks
-    # for (``a[x]``) count even under --no-optional.
-    for name, deps in edges.items():
-        for dep in deps & nodes:
+    # for (``a[x]``) count even under --no-optional. Non-local packages are
+    # collapsed: a node depends on every node it reaches through them.
+    for name in nodes:
+        for dep in _local_reach(edges[name], edges, nodes):
             if dep != name:
                 graph.forward[name].add(dep)
-    graph.root_requirements = (
-        _expand_entries(_manifest_root_entries(manifest), optional_index) & nodes
+    graph.root_requirements = _local_reach(
+        _expand_entries(_manifest_root_entries(manifest), optional_index),
+        edges,
+        nodes,
     )
 
     # Build reverse edges from forward
@@ -503,16 +544,19 @@ def load_workspaces(
     ``lock_path`` is the lock's real file (symlinks resolved), which is what
     git sees change. ``workspace_root`` is the directory the lock was given
     in: a ``uv.lock`` symlinked to ``locks/uv.lock`` still belongs to the
-    workspace next to the symlink. The returned list preserves input order.
+    workspace next to the symlink. Two workspaces may share one lock through
+    symlinks, so a lock is a duplicate only when both its real file and its
+    workspace root repeat. The returned list preserves input order.
     """
     workspaces: list[Workspace] = []
-    seen: set[Path] = set()
+    seen: set[tuple[Path, Path]] = set()
     for path in lock_paths:
         abs_path = _true_case(path.resolve())
-        if abs_path in seen:
+        workspace_root = _true_case(path.absolute().parent.resolve())
+        if (abs_path, workspace_root) in seen:
             logger.warning("Duplicate lock file ignored: %s", abs_path)
             continue
-        seen.add(abs_path)
+        seen.add((abs_path, workspace_root))
         graph = parse_lock_file(
             abs_path,
             include_dev=include_dev,
@@ -521,8 +565,9 @@ def load_workspaces(
         workspaces.append(
             Workspace(
                 lock_path=abs_path,
-                workspace_root=_true_case(path.absolute().parent.resolve()),
+                workspace_root=workspace_root,
                 graph=graph,
+                link_path=_true_case(workspace_root / path.name),
             )
         )
     return workspaces

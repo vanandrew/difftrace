@@ -295,6 +295,26 @@ def _lock_rel(ws: Workspace, git_root: Path) -> str | None:
     return _git_rel(ws.lock_path, git_root)
 
 
+def _link_rel(ws: Workspace, git_root: Path) -> str | None:
+    """The lock path as given (the symlink, if it is one) relative to the git
+    root, or None if outside."""
+    return _git_rel(ws.link_path or ws.workspace_root / "uv.lock", git_root)
+
+
+def _lock_retargeted(ws: Workspace, git_root: Path, changed: set[str]) -> bool:
+    """True if the given lock path is a symlink whose target changed.
+
+    git reports a retarget as a change to the link alone; the old and new
+    targets can both be unchanged, or outside the repository.
+    """
+    link_rel = _link_rel(ws, git_root)
+    return (
+        link_rel is not None
+        and link_rel != _lock_rel(ws, git_root)
+        and link_rel in changed
+    )
+
+
 def _members(ws: Workspace) -> dict[str, WorkspacePackage]:
     return {n: p for n, p in ws.graph.packages.items() if p.is_member}
 
@@ -498,9 +518,13 @@ def _detect_file_changes(
             dir_triggers=dir_triggers,
         )
         # The lock's real file is a trigger for its workspace even when it
-        # isn't at the workspace root (a uv.lock symlinked elsewhere). Under
-        # --lock-scope the lock diff handles it instead.
-        if not args.lock_scope and _lock_rel(ws, git_root) in changed_set:
+        # isn't at the workspace root (a uv.lock symlinked elsewhere), and so
+        # is the symlink itself under whatever name it was given. Under
+        # --lock-scope the lock diff handles both instead.
+        if not args.lock_scope and (
+            _lock_rel(ws, git_root) in changed_set
+            or _lock_retargeted(ws, git_root, changed_set)
+        ):
             ws_test_all = True
         if ws_test_all:
             directly = set(reportable[i])
@@ -535,17 +559,18 @@ def _apply_lock_scope(
     merge_base: str | None = None
     merge_base_looked_up = False
     for i, ws in enumerate(workspaces):
-        lock_rel = _lock_rel(ws, git_root)
-        if lock_rel is None:
-            continue  # outside the git root — can't diff via git
-        link_rel = _git_rel(ws.workspace_root / "uv.lock", git_root)
-        if link_rel is not None and link_rel != lock_rel and link_rel in changed_set:
-            # The uv.lock symlink itself changed (pointed at another file):
+        # Checked before the lock's own location: a symlink retargeted to a
+        # file outside the repository has no git path, but the link does.
+        if _lock_retargeted(ws, git_root, changed_set):
+            # The lock symlink itself changed (pointed at another file):
             # there is no single base revision of "the lock" to diff.
             ws_directly[i] = set(reportable[i])
             if not is_multi:
                 test_all = True
             continue
+        lock_rel = _lock_rel(ws, git_root)
+        if lock_rel is None:
+            continue  # outside the git root — can't diff via git
         if lock_rel not in changed_set:
             continue
         if not merge_base_looked_up:

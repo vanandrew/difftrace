@@ -122,7 +122,7 @@ If you don't set `base`, the action chooses one from the triggering event:
 | `merge_group` | The merge queue's base commit (`github.event.merge_group.base_sha`) |
 | `push` | `github.event.before` (the commit before the push) |
 | `push`, first push of a new branch | `origin/<default branch>` |
-| `push` after a force-push (the previous commit is gone) | `origin/<default branch>` |
+| `push` after a force-push (the previous commit is gone, or isn't an ancestor of the pushed commit) | `origin/<default branch>` |
 | Anything else (`schedule`, `workflow_dispatch`, …) | `origin/<default branch>` |
 
 The `push` case matters for push-to-main workflows: by the time the job runs, `origin/main` already points at the pushed commit, so diffing against it would find nothing.
@@ -367,7 +367,7 @@ With one lock file, a trigger at either the repo root or the workspace root sets
 
 - **Workspace not at the repo root:** paths are converted between the repo root and the workspace root automatically.
 - **Submodules:** a package (or path dependency) that is a git submodule changes when its commit is bumped; git reports that as the directory itself, which maps to the package.
-- **Symlinked lock file:** a `uv.lock` that is a symlink belongs to the workspace next to the symlink, and a change to the file it points to counts as a change to that workspace's lock. Under lock scoping, pointing the symlink at a different file reports every package, since there is no single earlier lock to compare against.
+- **Symlinked lock file:** a lock file that is a symlink belongs to the workspace next to the symlink, and a change to the file it points to counts as a change to that workspace's lock. Pointing the symlink at a different file reports every package, whatever the symlink is named and even if the new file is outside the repository, since there is no single earlier lock to compare against. Two workspaces can share one lock through symlinks; each is analyzed separately.
 - **Root package:** a package whose source is the workspace root itself (`.`), such as a virtual workspace root, is never matched to files, since it would otherwise match every file in the repo. It's also left out of the result.
 - **Dependency cycles:** the traversal tracks visited packages, so cycles terminate.
 
@@ -380,7 +380,7 @@ A workspace member can depend on a local package that isn't a workspace member, 
 util = { path = "../../libs/util", editable = true }
 ```
 
-uv records such packages in `uv.lock` with their directory, and difftrace treats them as part of the graph: a change to a file under `libs/util/` affects every member that depends on `util`, directly or transitively. The path dependency itself is never reported, since it isn't a workspace member and has no place in a per-member matrix. It counts as a dependency, not a direct change, so `--direct-only` leaves its dependents out.
+uv records such packages in `uv.lock` with their directory, and difftrace treats them as part of the graph: a change to a file under `libs/util/` affects every member that depends on `util`, directly or transitively, including through third-party packages (a member that uses `requests`, which uses a local `urllib3`, depends on `urllib3`). The path dependency itself is never reported, since it isn't a workspace member and has no place in a per-member matrix. It counts as a dependency, not a direct change, so `--direct-only` leaves its dependents out.
 
 This also covers a local wheel or sdist file (`{ path = "vendor/pkg-1.0-py3-none-any.whl" }`), and a dependency with a different path per platform (several sources with `marker`s): a change under any of its paths counts.
 

@@ -131,6 +131,13 @@ runs:
                 # clone doesn't contain it.
                 base="$FALLBACK"
                 fallback_reason="Pre-push commit $PUSH_BEFORE is not in the clone (force-push?)"
+              elif ! git merge-base --is-ancestor "$PUSH_BEFORE" HEAD 2>/dev/null; then
+                # A force-push whose old tip is still reachable (through a tag
+                # or another branch): its merge base with HEAD is not the old
+                # tip, and after a rewind it is HEAD itself, which would diff
+                # to nothing.
+                base="$FALLBACK"
+                fallback_reason="Pre-push commit $PUSH_BEFORE is not an ancestor of HEAD (force-push?)"
               else
                 base="$PUSH_BEFORE"
                 echo "Auto-detected base ref for push: $base"
