@@ -743,3 +743,33 @@ class TestCopilotReviewRegressions:
             {"name": "api", "workspace": "python2"},
             {"name": "core", "workspace": "python2"},
         ]
+
+    def test_member_required_by_root_tooling_keeps_its_deps_scoped(self, repo):
+        """Root dev tool → registry package → member app → local util.
+
+        app being reachable from the root must not make util root-only.
+        """
+        write(
+            repo,
+            "uv.lock",
+            'version = 1\n\n[manifest]\nmembers = ["app", "worker"]\n'
+            'dependency-groups = { dev = [{ name = "pkgtool" }] }\n\n'
+            '[[package]]\nname = "app"\nversion = "0.1"\n'
+            'source = { editable = "packages/app" }\n'
+            'dependencies = [{ name = "util" }]\n\n'
+            '[[package]]\nname = "worker"\nversion = "0.1"\n'
+            'source = { editable = "packages/worker" }\n\n'
+            '[[package]]\nname = "pkgtool"\nversion = "1.0"\n'
+            'source = { registry = "https://pypi.org/simple" }\n'
+            'dependencies = [{ name = "app" }]\n\n'
+            '[[package]]\nname = "util"\nversion = "0.1"\n'
+            'source = { editable = "libs/util" }\n',
+        )
+        write(repo, "libs/util/u.py")
+        commit(repo, "base")
+        git(repo, "branch", "base")
+        write(repo, "libs/util/u.py", "changed\n")
+        commit(repo, "util")
+        result = difftrace(repo, *lock_args(repo, "uv.lock"))
+        assert result["test_all"] is False
+        assert result["affected"] == ["app"]

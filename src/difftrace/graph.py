@@ -63,9 +63,13 @@ class DependencyGraph:
         roots = {
             n for n, p in self.packages.items() if p.is_member and n not in reportable
         }
-        return reachable_stopping_at(
-            roots | self.root_requirements, self.forward, reportable
-        ) | (self.root_requirements - reportable)
+        # A reportable member the root requires (directly, or through a
+        # third-party tool) is not a starting point: what it depends on is
+        # scoped to it, not root-only.
+        root_reqs = self.root_requirements - reportable
+        return reachable_stopping_at(roots | root_reqs, self.forward, reportable) | (
+            root_reqs
+        )
 
 
 @dataclass
