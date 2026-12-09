@@ -6,13 +6,9 @@
 
 # difftrace
 
-Change detection for [uv](https://docs.astral.sh/uv/) monorepos. Parses `uv.lock` to build the workspace dependency graph, maps `git diff` output to packages, and BFS-traverses reverse dependencies to find all transitively affected packages.
+Change detection for [uv](https://docs.astral.sh/uv/) monorepos: given a `git diff`, difftrace tells you which workspace packages are affected, so CI only tests, builds, and deploys those.
 
-**Zero runtime dependencies** — stdlib only. Python 3.11+.
-
-## Why?
-
-In a monorepo with many packages, running every pipeline on every PR is slow and wasteful. difftrace figures out *which* packages are actually affected by a change — both directly (files changed inside the package) and transitively (a dependency of that package changed) — so your CI only builds, tests, lints, and deploys what matters.
+It reads the workspace dependency graph from `uv.lock`, maps each changed file to the package that contains it, and then adds every package that depends on a changed one, directly or transitively.
 
 ```
 packages/shared/lib.py changed
@@ -28,9 +24,32 @@ packages/shared/lib.py changed
 └──────┘ └────────┘
 ```
 
+**Zero runtime dependencies** (standard library only). Python 3.11+.
+
+## Contents
+
+- [What counts as a change](#what-counts-as-a-change)
+- [GitHub Action](#github-action)
+- [Command line](#command-line)
+- [Lock scoping](#lock-scoping)
+- [How it works](#how-it-works)
+- [Compatibility](#compatibility)
+
+## What counts as a change
+
+| Changed file | Result |
+|---|---|
+| A file inside a package (e.g. `packages/api/src/app.py`, `packages/api/pyproject.toml`) | That package, plus every package that depends on it |
+| A root trigger: the workspace's top-level `pyproject.toml` or `uv.lock`, or anything under `.github/` | Every package (`test_all`) |
+| Anything else (e.g. `README.md`, `scripts/`) | Nothing |
+
+You can add your own root triggers (e.g. `Dockerfile` or `docker/`), ignore files by extension (e.g. `.md`), and, with [lock scoping](#lock-scoping), make a `uv.lock` change affect only the packages that use the changed dependencies instead of everything.
+
 ## GitHub Action
 
-difftrace ships as a composite GitHub Action so you can use it directly in your workflows. It handles Python setup, installation, and output parsing for you.
+difftrace ships as a composite action. It installs uv and difftrace, picks the right base ref for the event, and turns the result into a job matrix.
+
+### Quick start
 
 ```yaml
 jobs:
@@ -39,12 +58,11 @@ jobs:
     outputs:
       matrix: ${{ steps.diff.outputs.matrix }}
       has_affected: ${{ steps.diff.outputs.has_affected }}
-      test_all: ${{ steps.diff.outputs.test_all }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
-          fetch-depth: 0  # required so git diff can see the full history
-      - uses: vanandrew/difftrace@v1
+          fetch-depth: 0  # required: difftrace needs history to diff against
+      - uses: vanandrew/difftrace@v1.5.1
         id: diff
 
   test:
@@ -55,11 +73,15 @@ jobs:
       matrix: ${{ fromJson(needs.detect.outputs.matrix) }}
       fail-fast: false
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - name: Run pytest
-        run: uv run --directory packages/${{ matrix.package }} pytest
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      # Assumes each package lives at packages/<package name>.
+      - run: uv run --directory packages/${{ matrix.package }} pytest
+```
 
+`matrix.package` works for any per-package job: tests, linting, image builds, deploys. Later jobs can reuse the same matrix:
+
+```yaml
   build:
     needs: [detect, test]
     if: needs.detect.outputs.has_affected == 'true'
@@ -67,12 +89,8 @@ jobs:
     strategy:
       matrix: ${{ fromJson(needs.detect.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Build image
-        run: |
-          docker build \
-            -f packages/${{ matrix.package }}/Dockerfile \
-            -t ${{ matrix.package }}:${{ github.sha }} .
+      - uses: actions/checkout@v7
+      - run: docker build -f packages/${{ matrix.package }}/Dockerfile -t ${{ matrix.package }}:${{ github.sha }} .
 
   deploy:
     needs: [detect, build]
@@ -81,170 +99,168 @@ jobs:
     strategy:
       matrix: ${{ fromJson(needs.detect.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Deploy ${{ matrix.package }}
-        run: echo "Deploying ${{ matrix.package }}"
+      - uses: actions/checkout@v7
+      - run: echo "Deploying ${{ matrix.package }}"
 ```
 
-The `matrix.package` output works with any per-package step — tests, builds, linting, deploys, etc. The example above shows a typical pipeline where each stage gates the next: **detect** → **test** → **build** → **deploy**. The `build` job only runs for packages that pass tests, and `deploy` only runs on the `main` branch.
+`needs: test` waits for the **whole** test matrix, so one failing package blocks `build` for every package. If you want each package to move through its own pipeline independently, put its test, build, and deploy steps in a single matrix job.
 
-> **Note:** `fetch-depth: 0` is required on the checkout step so that `git diff` can compare against the base ref. Without it, the shallow clone won't have enough history and difftrace will fail.
+When a root trigger fires, `matrix` already lists every package, so you don't need a separate code path for `test_all`.
 
-### Base Ref Auto-Detection
+> **Important:** check out with `fetch-depth: 0`. A shallow clone doesn't contain the base commit, so difftrace can't compute the diff and fails.
 
-When no explicit `base` is provided, the action automatically picks the right ref based on the GitHub event:
+### Base ref
 
-| Event | Base ref used |
-|-------|---------------|
+If you don't set `base`, the action chooses one from the triggering event:
+
+| Event | Base ref |
+|---|---|
 | `pull_request` | `origin/<PR target branch>` |
-| `push` | `github.event.before` (the pre-push SHA) |
-| Other / fallback | `origin/<default branch>` |
+| `push` | `github.event.before` (the commit before the push) |
+| `push`, first push of a new branch | `origin/<default branch>` |
+| Anything else | `origin/<default branch>` |
 
-This matters for **push-to-main workflows**: by the time the action runs, `origin/main` already points to the just-pushed commit, so diffing against it would produce an empty diff. The action avoids this by using the pre-push SHA instead.
+The `push` case matters for push-to-main workflows: by the time the job runs, `origin/main` already points at the pushed commit, so diffing against it would find nothing.
 
-You can always override with an explicit `base`:
+To override it:
 
 ```yaml
-- uses: vanandrew/difftrace@v1
+- uses: vanandrew/difftrace@v1.5.1
   with:
     base: origin/develop
 ```
 
-### Action Inputs
+### Inputs
+
+All inputs are optional. List inputs are comma-separated.
 
 | Input | Default | Description |
-|-------|---------|-------------|
-| `base` | auto-detect | Base ref to diff against (see above) |
-| `lock-file` | `uv.lock` | Path(s) to uv lock file(s). Newline- or comma-separated for multi-workspace repos |
-| `exclude-packages` | — | Comma-separated list of packages to exclude |
-| `exclude-extensions` | — | Comma-separated list of file extensions to ignore in the diff (e.g. `.md,.txt`). Excluded files don't contribute to package mapping or root triggers |
-| `no-dev` | `false` | Exclude dev dependencies from the dependency graph |
-| `no-optional` | `false` | Exclude optional dependencies from the dependency graph |
-| `direct-only` | `false` | Only output directly changed packages, skip transitive dependents |
-| `test-all` | `false` | Force testing all packages, skipping git diff entirely |
-| `lock-scope` | `false` | Scope `uv.lock` changes by dependency graph instead of triggering `test_all` (see [Lock Scoping](#lock-scoping)) |
-| `root-triggers` | — | Comma-separated list of additional trigger patterns (e.g. `Dockerfile,docker/`) |
-| `verbose` | `false` | Enable debug logging to stderr |
+|---|---|---|
+| `base` | auto-detected | Git ref to diff against (see [Base ref](#base-ref)) |
+| `lock-file` | `uv.lock` | Path to `uv.lock`. Give several (newline- or comma-separated) for a [multi-workspace repo](#multi-workspace-repos) |
+| `exclude-packages` | | Package names to drop from the result. In a multi-workspace repo, a name is dropped from every workspace |
+| `exclude-extensions` | | File extensions to ignore, e.g. `.md,.txt`. Ignored files don't map to packages or fire root triggers. Leading dot optional, case-insensitive |
+| `root-triggers` | | Extra root triggers, e.g. `Dockerfile,docker/`. End with `/` for a directory; `*`, `?`, and `[...]` work as globs |
+| `lock-scope` | `false` | Map `uv.lock` changes to the packages that use the changed dependencies instead of firing `test_all` (see [Lock scoping](#lock-scoping)) |
+| `direct-only` | `false` | Report only directly changed packages, not their dependents |
+| `test-all` | `false` | Skip the diff and report every package |
+| `no-dev` | `false` | Leave dev dependencies out of the dependency graph |
+| `no-optional` | `false` | Leave optional dependencies out of the dependency graph |
+| `verbose` | `false` | Write debug logs to stderr |
 
-### Action Outputs
+### Outputs
 
 | Output | Description |
-|--------|-------------|
-| `affected` | JSON array of affected package names. In multi-lock mode, names are qualified as `workspace/name` |
-| `matrix` | Single-lock: `{"package": [...]}`. Multi-lock: `{"include": [{"package","workspace"}, ...]}` |
-| `has_affected` | `"true"` or `"false"` |
-| `test_all` | `"true"` if a root trigger fires or `test-all` input is set. Single-lock: any trigger match (git-root or workspace-root). Multi-lock: only git-root triggers; sub-workspace triggers stay scoped to that workspace |
+|---|---|
+| `matrix` | JSON for `strategy.matrix`. One lock file: `{"package": [...]}`. Several: `{"include": [{"package": ..., "workspace": ...}, ...]}` |
+| `affected` | JSON array of affected package names. With several lock files, names are `workspace/name` |
+| `has_affected` | `"true"` if any package is affected, otherwise `"false"`. Use it to skip matrix jobs, which fail on an empty matrix |
+| `test_all` | `"true"` if a root trigger fired or `test-all` was set (see [Root triggers](#root-triggers) for how this works with several lock files) |
 
-### Multi-Workspace Repos
+The action also writes these values to the job summary.
 
-If your monorepo has sub-projects with incompatible dependencies or different Python versions, each will have its own `uv.lock`. Pass them all as newline-separated paths:
+### Multi-workspace repos
+
+If parts of your repo need incompatible dependencies or different Python versions, each part has its own `uv.lock`. Pass all of them:
 
 ```yaml
-- uses: vanandrew/difftrace@v1
-  id: diff
-  with:
-    lock-file: |
-      python/uv.lock
-      python2/uv.lock
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.diff.outputs.matrix }}
+      has_affected: ${{ steps.diff.outputs.has_affected }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: vanandrew/difftrace@v1.5.1
+        id: diff
+        with:
+          lock-file: |
+            python/uv.lock
+            python2/uv.lock
 
-- name: Test
-  strategy:
-    matrix: ${{ fromJson(steps.diff.outputs.matrix) }}
-  run: |
-    uv run --directory ${{ matrix.workspace }} pytest packages/${{ matrix.package }}
+  test:
+    needs: detect
+    if: needs.detect.outputs.has_affected == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: ${{ fromJson(needs.detect.outputs.matrix) }}
+      fail-fast: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+      # Assumes each package lives at <workspace>/packages/<package name>.
+      - run: uv run --directory ${{ matrix.workspace }} pytest packages/${{ matrix.package }}
 ```
 
-difftrace routes each changed file to the workspace whose root is the longest-matching prefix, then runs the BFS per-workspace and unions the results. Packages with colliding names are disambiguated by their workspace label.
+Each changed file belongs to the workspace with the longest matching root directory, and each workspace is analyzed separately. Each matrix entry carries its `workspace` (the lock file's directory, relative to the repo root), so two workspaces can both have a package called `api`.
 
-Trigger scope in multi-lock mode:
+A change to a workspace's own `pyproject.toml` or `uv.lock` affects every package in that workspace only. A root trigger at the repo root affects every workspace.
 
-- **Git-root triggers** (top-level `pyproject.toml`, `uv.lock`, `.github/`) fan out to every workspace via global `test_all`.
-- **Sub-workspace triggers** (e.g. `python/uv.lock`, `python2/pyproject.toml`) mark every package in *that* workspace as directly changed, but don't force a full test run across sibling workspaces.
+## Command line
 
-## Installation
+### Install
 
 ```bash
-pip install difftrace
+pip install difftrace       # or: uv add --dev difftrace
+uvx difftrace --help        # or run it without installing
 ```
 
-Or with uv:
+### Usage
 
 ```bash
-uv add difftrace --dev
-```
+difftrace                                   # diff against origin/main, human-readable
+difftrace --base origin/develop             # diff against another ref
+difftrace --json                            # JSON for scripts and CI
+difftrace --names                           # affected package names, one per line
+difftrace --paths                           # affected package directories, one per line
+difftrace --detailed                        # also show which package each file mapped to
 
-## CLI Usage
+difftrace --direct-only                     # skip dependents
+difftrace --test-all                        # skip the diff, report everything
+difftrace --lock-scope                      # scope uv.lock changes (see Lock scoping)
 
-```bash
-# Show affected packages (human-readable)
-difftrace --base origin/main
-
-# JSON output for CI pipelines
-difftrace --base origin/main --json
-
-# Just the package names, one per line (useful for scripting)
-difftrace --names
-
-# Just the source paths, one per line
-difftrace --paths
-
-# Only directly changed packages (skip transitive dependents)
-difftrace --direct-only
-
-# Force testing all packages (skip git diff entirely)
-difftrace --test-all
-
-# Scope uv.lock changes by dependency graph instead of rebuilding everything
-difftrace --lock-scope
-
-# Show which files mapped to which packages
-difftrace --detailed
-
-# Custom lock file path
-difftrace --lock-file path/to/uv.lock
-
-# Multiple lock files (multi-workspace monorepos)
+difftrace --lock-file path/to/uv.lock       # lock file elsewhere
 difftrace --lock-file python/uv.lock --lock-file python2/uv.lock
 
-# Exclude dev/optional dependencies from the graph
-difftrace --no-dev --no-optional
-
-# Exclude specific packages from the output
-difftrace --exclude docs --exclude examples
-
-# Ignore docs-only changes (matched files don't trigger tests)
-difftrace --exclude-ext .md --exclude-ext .rst
-
-# Add custom root-level triggers
-difftrace --root-trigger Dockerfile --root-trigger "config/"
-
-# Debug logging
-difftrace -v
+difftrace --exclude docs --exclude examples           # drop packages from the result
+difftrace --exclude-ext .md --exclude-ext .rst        # ignore docs-only changes
+difftrace --root-trigger Dockerfile --root-trigger docker/
+difftrace --no-dev --no-optional                      # smaller dependency graph
 ```
 
-### Output Formats
+### Output
 
-**Human-readable** (default):
+Package lists are sorted by name.
+
+**Default:**
+
 ```
 Affected packages (3):
-  - shared (direct)
   - api (transitive)
+  - shared (direct)
   - worker (transitive)
 ```
 
-**Human-readable with `--detailed`**:
+When a root trigger fires, the list starts with `Testing all packages` and every package is marked `(direct)`.
+
+**`--detailed`** adds the file-to-package mapping. Files that match no package show `(root/unmatched)`:
+
 ```
 Changed files (2):
-  packages/shared/lib.py -> shared
-  README.md -> (root/unmatched)
+  README.md  -> (root/unmatched)
+  packages/shared/lib.py  -> shared
 
 Affected packages (3):
-  - shared (direct)
   - api (transitive)
+  - shared (direct)
   - worker (transitive)
 ```
 
-**JSON** (`--json`):
+**`--json`:**
+
 ```json
 {
   "directly_changed": ["shared"],
@@ -253,12 +269,15 @@ Affected packages (3):
 }
 ```
 
-**JSON** (multi-lock — entries qualified by workspace):
+With `--detailed`, the JSON also has a `file_mapping` object (file → package name, or `null`).
+
+**`--json` with several lock files.** Entries are qualified by workspace, and the workspaces are listed:
+
 ```json
 {
   "directly_changed": [{"name": "shared", "workspace": "python"}],
   "affected": [
-    {"name": "api",    "workspace": "python"},
+    {"name": "api", "workspace": "python"},
     {"name": "shared", "workspace": "python"},
     {"name": "worker", "workspace": "python2"}
   ],
@@ -267,91 +286,86 @@ Affected packages (3):
 }
 ```
 
-**Names** (`--names`):
+**`--names`** and **`--paths`** print one entry per line. With several lock files, names are `workspace/name` and paths start at the repo root.
+
 ```
-api
-shared
-worker
+$ difftrace --names        $ difftrace --paths
+api                        packages/api
+shared                     packages/shared
+worker                     packages/worker
 ```
 
-**Paths** (`--paths`):
-```
-packages/api
-packages/shared
-packages/worker
-```
-
-### All Flags
+### Flags
 
 | Flag | Default | Description |
-|------|---------|-------------|
-| `--base` | `origin/main` | Base git ref to diff against |
-| `--lock-file` | `uv.lock` | Path to uv lock file (repeatable for multi-workspace repos) |
-| `--json` | off | Output as JSON |
-| `--names` | off | Output affected package names, one per line |
-| `--paths` | off | Output affected source paths, one per line |
-| `--direct-only` | off | Only report directly changed packages |
-| `--test-all` | off | Force testing all packages, skip git diff entirely |
-| `--lock-scope` | off | Scope `uv.lock` changes by dependency graph instead of triggering `test_all` (see [Lock Scoping](#lock-scoping)) |
-| `--detailed` | off | Include file-to-package mappings in output |
-| `--no-dev` | off | Exclude dev dependencies from the graph |
-| `--no-optional` | off | Exclude optional dependencies from the graph |
-| `--root-trigger` | — | Additional root-level trigger patterns (repeatable) |
-| `--exclude` | — | Exclude a package from the affected set (repeatable) |
-| `--exclude-ext` | — | Ignore changed files with this extension (repeatable, e.g. `.md`). Matched files don't contribute to package mapping or root triggers |
-| `-v` / `--verbose` | off | Enable debug logging |
+|---|---|---|
+| `--base REF` | `origin/main` | Git ref to diff against |
+| `--lock-file PATH` | `uv.lock` | Path to `uv.lock`. Repeat for a multi-workspace repo |
+| `--json` | | Print JSON |
+| `--names` | | Print affected package names, one per line |
+| `--paths` | | Print affected package directories, one per line |
+| `--detailed` | | Also show which package each changed file mapped to |
+| `--direct-only` | | Report only directly changed packages |
+| `--test-all` | | Skip the diff and report every package |
+| `--lock-scope` | | Map `uv.lock` changes to the packages that use them (see [Lock scoping](#lock-scoping)) |
+| `--exclude PACKAGE` | | Drop a package from the result. Repeatable |
+| `--exclude-ext EXT` | | Ignore changed files with this extension. Leading dot optional, case-insensitive. Repeatable |
+| `--root-trigger PATTERN` | | Add a root trigger. End with `/` for a directory; globs work. Repeatable |
+| `--no-dev` | | Leave dev dependencies out of the graph |
+| `--no-optional` | | Leave optional dependencies out of the graph |
+| `-v`, `--verbose` | | Write debug logs to stderr |
+| `--version` | | Print the version and exit |
 
-> `--json`, `--names`, and `--paths` are mutually exclusive. If none are specified, human-readable output is used.
+`--json`, `--names`, and `--paths` can't be combined. Without any of them, output is human-readable.
 
-## How It Works
+## Lock scoping
 
-1. **Parse** each `uv.lock` to extract workspace members and their inter-package dependencies (external packages are excluded)
-2. **Diff** `git diff --name-only base...HEAD` to get changed files
-3. **Route** each changed file to the workspace whose root is the longest-matching prefix (single-lock: all files go to the one workspace)
-4. **Map** within each workspace: changed files to packages via longest source-path prefix matching
-5. **Traverse** the reverse dependency graph (BFS) per workspace to find all transitively affected packages, then union
+By default, any `uv.lock` change is a root trigger: bump one dependency and every package rebuilds. In a large monorepo, most bumps only matter to a few packages.
 
-### Root Triggers
+With `--lock-scope` (action input `lock-scope: true`), difftrace looks at what actually changed in the lock instead:
 
-Certain files indicate a config change broad enough to affect every package. By default, changes to `pyproject.toml`, `uv.lock`, or anything under `.github/` are treated as triggers. You can add custom patterns with `--root-trigger`.
+1. **Diff the lock.** It reads the lock at the base ref (`git show <base>:uv.lock`) and compares it to the current one. A locked package counts as changed if it was added or removed, or its version, source, or file hashes changed. A re-lock that changes nothing else (for example, only the lock's `revision` number after a uv upgrade) affects nothing.
+2. **Walk back to your packages.** It builds a graph of every locked package, third-party ones included, and follows each changed package back to the workspace packages that depend on it, directly or transitively. Those are added to the result.
+3. **Fall back when it can't be sure.** It reports every package if:
+   - the lock is new, or its base version can't be read;
+   - the workspace member list, the manifest's `dependency-groups`, or the top-level `requires-python` or `resolution-markers` changed;
+   - a changed package isn't reachable from any workspace package. That's typically shared tooling (pytest, coverage, linters) that every package's CI uses.
 
-Scope depends on the lock count:
+difftrace leans toward building too much, never too little:
 
-- **Single-lock** — any trigger match (whether at git root or nested workspace root) sets `test_all: true`.
-- **Multi-lock** — only triggers at the git root set global `test_all`. A sub-workspace's own `uv.lock` / `pyproject.toml` marks that workspace's packages as directly changed but doesn't fan out to sibling workspaces.
+- It follows dependencies by name and ignores environment markers, so a platform-specific dependency can pull in a package that doesn't use it on your platform.
+- Build-backend requirements (`[build-system] requires`) aren't recorded in `uv.lock`. Changing them means editing a package's `pyproject.toml`, which the file rules already catch.
 
-### Lock Scoping
+Lock scoping is opt-in and works with the other options. `--no-dev` and `--no-optional` shrink its graph the same way. Under `--direct-only`, packages reached through the lock are left out, because they count as transitive. With several lock files, a fallback affects only that lock's workspace.
 
-By default a `uv.lock` change is a blanket root trigger: bump one dependency and every package rebuilds. In a large monorepo most dependency bumps touch only a handful of packages, so that fan-out is mostly wasted work.
+## How it works
 
-With `lock-scope` (`--lock-scope`), `uv.lock` stops being a blanket trigger. Instead difftrace diffs the lock against its base revision and maps the change to the packages that actually use it:
+1. **Parse** each `uv.lock` for the workspace members and the dependencies between them.
+2. **Diff:** run `git diff --name-only <base>...HEAD` to list changed files. The three dots compare against the merge base, so commits made on the base branch since you branched don't count.
+3. **Route** each file to the workspace with the longest matching root directory (with one lock file, everything goes to that workspace).
+4. **Map** each file to the package with the longest matching source directory, so `packages/api-extra/foo.py` maps to `api-extra`, not `api`.
+5. **Traverse** the reverse dependency graph breadth-first to collect every dependent, then combine the results across workspaces.
 
-1. **Diff the lock.** Read the base revision with `git show <base>:uv.lock` and compare it to the working tree at the `[[package]]` level. A package counts as changed if it was added, removed, or its version / source / artifact hashes changed.
-2. **Reverse-walk the full graph.** difftrace builds a graph over *every* locked package — third-party packages included, not just workspace members — and reverse-walks each changed package to the members that transitively depend on it. Those members are unioned into the affected set.
-3. **Fall back when a change can't be mapped safely.** A change to the workspace members list, the manifest `dependency-groups`, or the top-level `requires-python` / `resolution-markers` falls back to `test_all`. So does a changed dependency that no member reaches — that's tooling (pytest, coverage, linters, …) that lives in the manifest dependency-groups and runs in every package's build, so it must rebuild everything.
+### Root triggers
 
-Two approximations, both on the safe side — difftrace never under-builds:
+Root triggers are files whose changes are broad enough to affect every package. The defaults are `pyproject.toml` and `uv.lock` at the workspace root, plus anything under `.github/`. Triggers match paths relative to the repo root or workspace root, so a package's own `packages/api/pyproject.toml` is an ordinary change to `api`, not a trigger. Glob triggers are matched against the whole relative path, and `*` also matches `/`, so `*.cfg` fires for a `.cfg` file anywhere in the repo.
 
-- Edges are walked by name, ignoring environment markers, so a platform-specific dependency may rebuild a member it didn't truly reach.
-- PEP 517 build-backend requirements aren't in the lock's dependency arrays, but the fall-back covers the tooling that matters.
+With one lock file, a trigger at either the repo root or the workspace root sets `test_all`. With several lock files, only triggers at the repo root set `test_all`. A trigger inside one workspace (its own `pyproject.toml` or `uv.lock`) marks that workspace's packages as directly changed and leaves the other workspaces alone.
 
-`lock-scope` is opt-in and composes with the other flags: `--no-dev` / `--no-optional` narrow the graph the same way they do for the member graph, and `--direct-only` still reports only directly changed packages (lock-derived members are transitive, so they're omitted under `--direct-only`).
+### Edge cases
 
-### Edge Cases
+- **Workspace not at the repo root:** paths are converted between the repo root and the workspace root automatically.
+- **Root package:** a package whose source is the workspace root itself (`.`), such as a virtual workspace root, is never matched to files, since it would otherwise match every file in the repo. It's also left out of the result.
+- **Dependency cycles:** the traversal tracks visited packages, so cycles terminate.
 
-- **Nested workspaces** — workspace root != git root? Paths are normalized automatically
-- **Virtual root packages** — skipped during file matching to avoid false positives (a virtual root at `.` would otherwise match every file)
-- **Cycles** — BFS uses a visited set to prevent infinite loops
-- **Longest prefix matching** — `packages/api-extra/foo.py` won't incorrectly match `packages/api`
+## Compatibility
 
-### Compatibility
+| | Supported |
+|---|---|
+| Python | 3.11+ (CI tests 3.11–3.15) |
+| `uv.lock` | format version 1, from uv 0.4.30 through current releases |
 
-| Component | Supported |
-|-----------|-----------|
-| Python | 3.11+ |
-| uv lock format | version 1 (uv 0.4.x – latest) |
-
-CI tests run against uv 0.4.30, 0.6.14, and the latest release.
+CI runs the tests against uv 0.4.30, 0.6.14, and the latest release.
 
 ## License
 
